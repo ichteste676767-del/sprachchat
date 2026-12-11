@@ -31,22 +31,29 @@ jobs:
               applicationId 'de.schrott.sprachchat'
               minSdk 26
               targetSdk 34
-              versionCode((System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
-              versionName '1.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+              versionCode(100 + (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
+              versionName '2.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '1')
             }
             signingConfigs {
               rel { storeFile file('key.jks'); storePassword 'schrott123'; keyAlias 'sprachchat'; keyPassword 'schrott123' }
             }
             buildTypes { release { minifyEnabled false; signingConfig signingConfigs.rel } }
             compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+            packagingOptions { jniLibs { useLegacyPackaging true } }
           }
-          dependencies { implementation 'androidx.webkit:webkit:1.11.0' }
+          dependencies {
+            implementation 'androidx.webkit:webkit:1.11.0'
+            implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+            implementation 'io.github.webrtc-sdk:android:125.6422.06'
+          }
 
           EOF_X
           cat > app/src/main/AndroidManifest.xml <<'EOF_X'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
             <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
@@ -62,7 +69,7 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
-              <service android:name=".CallService" android:exported="false" android:foregroundServiceType="microphone"/>
+              <service android:name=".VoipService" android:exported="false" android:foregroundServiceType="microphone"/>
             </application>
           </manifest>
 
@@ -77,42 +84,52 @@ jobs:
           import android.os.Build;
           import android.os.Bundle;
           import android.webkit.JavascriptInterface;
-          import android.webkit.PermissionRequest;
-          import android.webkit.WebChromeClient;
           import android.webkit.WebResourceRequest;
           import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
           import androidx.webkit.WebViewAssetLoader;
+          import org.json.JSONObject;
 
+          /* Nur die Oberfläche. Der Anruf selbst läuft in VoipService weiter, auch wenn die App zu ist. */
           public class MainActivity extends Activity {
             WebView wv;
-
-            /* WebView glaubt immer, sie ist sichtbar -> Mikro & Ton laufen im Hintergrund weiter */
-            public static class BgWebView extends WebView {
-              public BgWebView(android.content.Context c) { super(c); }
-              @Override
-              protected void onWindowVisibilityChanged(int v) { super.onWindowVisibilityChanged(android.view.View.VISIBLE); }
-            }
-            PermissionRequest pending;
+            String pendRoom, pendNick;
 
             public class Bridge {
-              @JavascriptInterface
-              public void call(final boolean on) {
-                runOnUiThread(new Runnable() { public void run() { setCall(on); } });
+              @JavascriptInterface public void join(final String room, final String nick) {
+                runOnUiThread(new Runnable() { public void run() { startJoin(room, nick); } });
+              }
+              @JavascriptInterface public void leave() {
+                runOnUiThread(new Runnable() { public void run() {
+                  Intent i = new Intent(MainActivity.this, VoipService.class).setAction("leave");
+                  if (VoipService.inst != null) startService(i);
+                  else show("{\"on\":false,\"status\":\"Aufgelegt\",\"people\":[]}");
+                }});
+              }
+              @JavascriptInterface public void mute() {
+                VoipService s = VoipService.inst;
+                if (s != null) s.toggleMute();
+              }
+              @JavascriptInterface public void vol(double v) {
+                VoipService s = VoipService.inst;
+                if (s != null) s.setVol(v);
+              }
+              @JavascriptInterface public void refresh() {
+                final String st = VoipService.inst != null ? VoipService.lastState : "{\"on\":false,\"status\":\"\",\"people\":[]}";
+                runOnUiThread(new Runnable() { public void run() { show(st); } });
               }
             }
 
             @Override
             protected void onCreate(Bundle b) {
               super.onCreate(b);
-              wv = new BgWebView(this);
+              wv = new WebView(this);
               setContentView(wv);
               WebSettings s = wv.getSettings();
               s.setJavaScriptEnabled(true);
               s.setDomStorageEnabled(true);
-              s.setMediaPlaybackRequiresUserGesture(false);
               final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
                   .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
               wv.setWebViewClient(new WebViewClient() {
@@ -121,69 +138,73 @@ jobs:
                   return loader.shouldInterceptRequest(r.getUrl());
                 }
               });
-              wv.setWebChromeClient(new WebChromeClient() {
-                @Override
-                public void onPermissionRequest(final PermissionRequest r) {
-                  runOnUiThread(new Runnable() { public void run() {
-                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                      r.grant(r.getResources());
-                    } else {
-                      pending = r;
-                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
-                    }
-                  }});
-                }
-              });
               wv.addJavascriptInterface(new Bridge(), "Android");
-              if (Build.VERSION.SDK_INT >= 33
-                  && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 2);
-              }
               wv.loadUrl("https://appassets.androidplatform.net/assets/index.html");
+              VoipService.ui = new VoipService.Listener() {
+                public void onUpdate(final String json) {
+                  runOnUiThread(new Runnable() { public void run() { show(json); } });
+                }
+              };
+            }
+
+            void show(String json) {
+              if (wv == null) return;
+              wv.evaluateJavascript("window.vcUpdate&&window.vcUpdate(" + json + ")", null);
+            }
+
+            void startJoin(String room, String nick) {
+              pendRoom = room;
+              pendNick = nick;
+              boolean mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+              boolean note = Build.VERSION.SDK_INT < 33
+                  || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
+              if (!mic || !note) {
+                if (Build.VERSION.SDK_INT >= 33)
+                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}, 1);
+                else
+                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                return;
+              }
+              reallyJoin();
+            }
+
+            void reallyJoin() {
+              Intent i = new Intent(this, VoipService.class).setAction("join")
+                  .putExtra("room", pendRoom).putExtra("nick", pendNick);
+              try {
+                startForegroundService(i);
+              } catch (Exception e) {
+                try {
+                  show(new JSONObject().put("on", false).put("status", "Konnte Anruf nicht starten: " + e.getMessage()).toString());
+                } catch (Exception x) { }
+              }
             }
 
             @Override
             public void onRequestPermissionsResult(int code, String[] p, int[] res) {
               super.onRequestPermissionsResult(code, p, res);
-              if (code == 1 && pending != null) {
-                if (res.length > 0 && res[0] == PackageManager.PERMISSION_GRANTED) pending.grant(pending.getResources());
-                else pending.deny();
-                pending = null;
+              if (code != 1) return;
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                reallyJoin();
+              } else {
+                show("{\"on\":false,\"status\":\"Ohne Mikrofon-Erlaubnis geht kein Anruf. Bitte in den Einstellungen erlauben.\",\"people\":[]}");
               }
-            }
-
-            void setCall(boolean on) {
-              Intent i = new Intent(this, CallService.class);
-              try {
-                if (on) startForegroundService(i); else stopService(i);
-              } catch (Exception e) { }
             }
 
             @Override
             public void onBackPressed() { moveTaskToBack(true); }
 
             @Override
-            protected void onPause() {
-              super.onPause();
-              if (wv != null) { wv.onResume(); wv.resumeTimers(); }
-            }
-
-            @Override
-            protected void onStop() {
-              super.onStop();
-              if (wv != null) { wv.onResume(); wv.resumeTimers(); }
-            }
-
-            @Override
             protected void onDestroy() {
-              stopService(new Intent(this, CallService.class));
+              VoipService.ui = null;
               if (wv != null) wv.destroy();
+              wv = null;
               super.onDestroy();
             }
           }
 
           EOF_X
-          cat > app/src/main/java/de/schrott/sprachchat/CallService.java <<'EOF_X'
+          cat > app/src/main/java/de/schrott/sprachchat/VoipService.java <<'EOF_X'
           package de.schrott.sprachchat;
 
           import android.app.Notification;
@@ -191,42 +212,522 @@ jobs:
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.app.Service;
+          import android.content.Context;
           import android.content.Intent;
           import android.content.pm.ServiceInfo;
+          import android.media.AudioManager;
           import android.os.Build;
+          import android.os.Handler;
+          import android.os.HandlerThread;
           import android.os.IBinder;
           import android.os.PowerManager;
+          import android.net.wifi.WifiManager;
 
-          public class CallService extends Service {
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import org.webrtc.AudioSource;
+          import org.webrtc.AudioTrack;
+          import org.webrtc.DataChannel;
+          import org.webrtc.IceCandidate;
+          import org.webrtc.MediaConstraints;
+          import org.webrtc.MediaStream;
+          import org.webrtc.MediaStreamTrack;
+          import org.webrtc.PeerConnection;
+          import org.webrtc.PeerConnectionFactory;
+          import org.webrtc.RtpReceiver;
+          import org.webrtc.SdpObserver;
+          import org.webrtc.SessionDescription;
+          import org.webrtc.audio.JavaAudioDeviceModule;
+
+          import java.util.ArrayList;
+          import java.util.Collections;
+          import java.util.HashMap;
+          import java.util.Iterator;
+          import java.util.List;
+          import java.util.Map;
+          import java.util.Random;
+          import java.util.concurrent.TimeUnit;
+
+          import okhttp3.OkHttpClient;
+          import okhttp3.Request;
+          import okhttp3.Response;
+          import okhttp3.WebSocket;
+          import okhttp3.WebSocketListener;
+
+          /* Der eigentliche Anruf: läuft komplett nativ im Vordergrund-Dienst, wie bei WhatsApp.
+             Signalisierung über Supabase Realtime (gleiches Protokoll wie Spiel & Web-Sprachchat). */
+          public class VoipService extends Service {
+            static final String SB_HOST = "iwhnstslxokflxwzheut.supabase.co";
+            static final String SB_KEY = "sb_publishable_lEymaVg-nG9gYdTPA3hcWQ_IR8TMY1W";
+
+            interface Listener { void onUpdate(String json); }
+            static volatile VoipService inst;
+            static volatile Listener ui;
+            static volatile String lastState = "{\"on\":false,\"status\":\"\",\"people\":[]}";
+
+            class Peer {
+              PeerConnection pc;
+              List<IceCandidate> q = new ArrayList<>();
+              boolean remoteSet = false;
+              String st = "NEW";
+              List<AudioTrack> remote = new ArrayList<>();
+            }
+
+            HandlerThread ht;
+            Handler h;
+            OkHttpClient http;
+            WebSocket ws;
+            PeerConnectionFactory factory;
+            AudioSource asrc;
+            AudioTrack local;
+            final Map<String, Peer> peers = new HashMap<>();
+            final Map<String, String> names = new HashMap<>();
+            String myId, nick = "Spieler", room = "schrott-world", topic, joinRef = "1", status = "";
+            int ref = 1;
+            boolean on = false, online = false, muted = false;
+            double vol = 1;
             PowerManager.WakeLock wl;
+            WifiManager.WifiLock wifi;
+            int wsGen = 0;
+
+            @Override
+            public void onCreate() {
+              super.onCreate();
+              inst = this;
+              ht = new HandlerThread("voip");
+              ht.start();
+              h = new Handler(ht.getLooper());
+              http = new OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).build();
+            }
 
             @Override
             public int onStartCommand(Intent intent, int flags, int id) {
+              startFg();
+              String act = intent != null ? intent.getAction() : null;
+              if ("leave".equals(act)) {
+                h.post(new Runnable() { public void run() { stopCall(); } });
+              } else if ("join".equals(act)) {
+                final String r = intent.getStringExtra("room"), n = intent.getStringExtra("nick");
+                h.post(new Runnable() { public void run() { startCall(r, n); } });
+              }
+              return START_NOT_STICKY;
+            }
+
+            void startFg() {
               NotificationManager nm = getSystemService(NotificationManager.class);
               nm.createNotificationChannel(new NotificationChannel("call", "Sprachchat", NotificationManager.IMPORTANCE_LOW));
               Intent open = new Intent(this, MainActivity.class);
               open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
               PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
+              Intent hang = new Intent(this, VoipService.class).setAction("leave");
+              PendingIntent ph = PendingIntent.getService(this, 1, hang, PendingIntent.FLAG_IMMUTABLE);
               Notification n = new Notification.Builder(this, "call")
                   .setContentTitle("Sprachchat läuft")
-                  .setContentText("Tippen zum Öffnen")
+                  .setContentText("Du bist im Anruf – tippen zum Öffnen")
                   .setSmallIcon(android.R.drawable.ic_btn_speak_now)
                   .setOngoing(true)
                   .setContentIntent(pi)
+                  .addAction(new Notification.Action.Builder(null, "Auflegen", ph).build())
                   .build();
               if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
               else startForeground(1, n);
-              if (wl == null) {
-                wl = ((PowerManager) getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sprachchat:call");
-                wl.acquire();
+            }
+
+            /* ---------- Anruf starten / beenden ---------- */
+            void startCall(String r, String n) {
+              if (on) return;
+              on = true;
+              muted = false;
+              room = r != null && r.length() > 0 ? r : "schrott-world";
+              nick = n != null && n.length() > 0 ? n : "Spieler";
+              myId = randId();
+              names.clear();
+              PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+              wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sprachchat:call");
+              wl.acquire();
+              try {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "sprachchat:wifi");
+                wifi.acquire();
+              } catch (Exception e) { wifi = null; }
+              AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+              am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+              am.setSpeakerphoneOn(!am.isWiredHeadsetOn() && !am.isBluetoothA2dpOn());
+              if (factory == null) {
+                PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(getApplicationContext()).createInitializationOptions());
+                JavaAudioDeviceModule adm = JavaAudioDeviceModule.builder(getApplicationContext())
+                    .setUseHardwareAcousticEchoCanceler(true)
+                    .setUseHardwareNoiseSuppressor(true)
+                    .createAudioDeviceModule();
+                factory = PeerConnectionFactory.builder().setAudioDeviceModule(adm).createPeerConnectionFactory();
               }
-              return START_NOT_STICKY;
+              MediaConstraints mc = new MediaConstraints();
+              mc.mandatory.add(new MediaConstraints.KeyValuePair("googEchoCancellation", "true"));
+              mc.mandatory.add(new MediaConstraints.KeyValuePair("googNoiseSuppression", "true"));
+              mc.mandatory.add(new MediaConstraints.KeyValuePair("googAutoGainControl", "true"));
+              mc.mandatory.add(new MediaConstraints.KeyValuePair("googHighpassFilter", "true"));
+              asrc = factory.createAudioSource(mc);
+              local = factory.createAudioTrack("mic" + myId, asrc);
+              local.setEnabled(true);
+              status = "Verbinde …";
+              push();
+              connectWs();
+            }
+
+            void stopCall() {
+              if (on) {
+                sendB("vleave", new JSONObject());
+                on = false;
+                online = false;
+                for (String id : new ArrayList<>(peers.keySet())) closePeer(id);
+                final WebSocket w = ws;
+                ws = null;
+                wsGen++;
+                if (w != null) {
+                  h.postDelayed(new Runnable() { public void run() { try { w.close(1000, "bye"); } catch (Exception e) { } } }, 300);
+                }
+                try { if (local != null) local.dispose(); } catch (Exception e) { }
+                try { if (asrc != null) asrc.dispose(); } catch (Exception e) { }
+                local = null;
+                asrc = null;
+                names.clear();
+                try { ((AudioManager) getSystemService(AUDIO_SERVICE)).setMode(AudioManager.MODE_NORMAL); } catch (Exception e) { }
+                if (wl != null && wl.isHeld()) wl.release();
+                if (wifi != null && wifi.isHeld()) wifi.release();
+                wl = null;
+                wifi = null;
+              }
+              status = "Aufgelegt";
+              push();
+              h.postDelayed(new Runnable() { public void run() { if (!on) { stopForeground(true); stopSelf(); } } }, 500);
+            }
+
+            static String randId() {
+              String a = "abcdefghijklmnopqrstuvwxyz0123456789";
+              Random r = new Random();
+              StringBuilder b = new StringBuilder();
+              for (int i = 0; i < 8; i++) b.append(a.charAt(r.nextInt(a.length())));
+              return b.toString();
+            }
+
+            /* ---------- Supabase Realtime (Phoenix-Protokoll) ---------- */
+            void connectWs() {
+              if (!on) return;
+              final int gen = ++wsGen;
+              topic = "realtime:" + room;
+              Request req = new Request.Builder()
+                  .url("wss://" + SB_HOST + "/realtime/v1/websocket?apikey=" + SB_KEY + "&vsn=1.0.0")
+                  .build();
+              ws = http.newWebSocket(req, new WebSocketListener() {
+                @Override public void onOpen(WebSocket w, Response r) {
+                  h.post(new Runnable() { public void run() { if (gen == wsGen) joinChannel(); } });
+                }
+                @Override public void onMessage(WebSocket w, final String text) {
+                  h.post(new Runnable() { public void run() { if (gen == wsGen) handle(text); } });
+                }
+                @Override public void onClosed(WebSocket w, int c, String why) {
+                  h.post(new Runnable() { public void run() { if (gen == wsGen) lost(); } });
+                }
+                @Override public void onFailure(WebSocket w, Throwable t, Response r) {
+                  h.post(new Runnable() { public void run() { if (gen == wsGen) lost(); } });
+                }
+              });
+              h.postDelayed(new Runnable() {
+                public void run() {
+                  if (gen != wsGen || !on) return;
+                  send("phoenix", "heartbeat", new JSONObject(), false);
+                  h.postDelayed(this, 25000);
+                }
+              }, 25000);
+            }
+
+            void lost() {
+              online = false;
+              if (!on) return;
+              status = "Verbindung weg – verbinde neu …";
+              push();
+              wsGen++;
+              h.postDelayed(new Runnable() { public void run() { if (on) connectWs(); } }, 3000);
+            }
+
+            void send(String t, String event, JSONObject payload, boolean withJoin) {
+              try {
+                JSONObject m = new JSONObject();
+                m.put("topic", t);
+                m.put("event", event);
+                m.put("payload", payload);
+                m.put("ref", String.valueOf(++ref));
+                if (withJoin) m.put("join_ref", joinRef);
+                if (ws != null) ws.send(m.toString());
+              } catch (Exception e) { }
+            }
+
+            void joinChannel() {
+              try {
+                joinRef = String.valueOf(++ref);
+                JSONObject bc = new JSONObject().put("self", false).put("ack", false);
+                JSONObject pr = new JSONObject().put("key", myId);
+                JSONObject cfg = new JSONObject().put("broadcast", bc).put("presence", pr)
+                    .put("postgres_changes", new JSONArray()).put("private", false);
+                JSONObject m = new JSONObject();
+                m.put("topic", topic);
+                m.put("event", "phx_join");
+                m.put("payload", new JSONObject().put("config", cfg));
+                m.put("ref", joinRef);
+                m.put("join_ref", joinRef);
+                if (ws != null) ws.send(m.toString());
+              } catch (Exception e) { }
+            }
+
+            void sendB(String event, JSONObject p) {
+              if (!online) return;
+              try {
+                p.put("id", myId);
+                JSONObject pl = new JSONObject().put("type", "broadcast").put("event", event).put("payload", p);
+                send(topic, "broadcast", pl, true);
+              } catch (Exception e) { }
+            }
+
+            void handle(String text) {
+              try {
+                JSONObject m = new JSONObject(text);
+                String ev = m.optString("event");
+                if (!topic.equals(m.optString("topic"))) return;
+                JSONObject p = m.optJSONObject("payload");
+                if (p == null) p = new JSONObject();
+                if ("phx_reply".equals(ev)) {
+                  if (joinRef.equals(m.optString("ref")) && "ok".equals(p.optString("status"))) {
+                    online = true;
+                    JSONObject tr = new JSONObject().put("type", "presence").put("event", "track")
+                        .put("payload", new JSONObject().put("n", nick).put("app", 1));
+                    send(topic, "presence", tr, true);
+                    names.put(myId, nick);
+                    sendB("vjoin", new JSONObject());
+                    status = "Verbunden · läuft auch im Hintergrund";
+                    push();
+                  } else if (joinRef.equals(m.optString("ref"))) {
+                    status = "Server lehnt ab: " + p.toString();
+                    push();
+                  }
+                } else if ("broadcast".equals(ev)) {
+                  JSONObject d = p.optJSONObject("payload");
+                  if (d != null) onBroadcast(p.optString("event"), d);
+                } else if ("presence_state".equals(ev)) {
+                  names.clear();
+                  names.put(myId, nick);
+                  addPresence(p);
+                  push();
+                } else if ("presence_diff".equals(ev)) {
+                  JSONObject j = p.optJSONObject("joins"), l = p.optJSONObject("leaves");
+                  if (l != null) { Iterator<String> it = l.keys(); while (it.hasNext()) { String k = it.next(); if (!k.equals(myId)) names.remove(k); } }
+                  if (j != null) addPresence(j);
+                  push();
+                } else if ("phx_error".equals(ev) || "phx_close".equals(ev)) {
+                  lost();
+                }
+              } catch (Exception e) { }
+            }
+
+            void addPresence(JSONObject o) {
+              Iterator<String> it = o.keys();
+              while (it.hasNext()) {
+                String k = it.next();
+                JSONObject v = o.optJSONObject(k);
+                String n = "Spieler";
+                if (v != null) {
+                  JSONArray metas = v.optJSONArray("metas");
+                  if (metas != null && metas.length() > 0) n = metas.optJSONObject(0).optString("n", "Spieler");
+                }
+                if (n.length() > 14) n = n.substring(0, 14);
+                names.put(k, n);
+              }
+            }
+
+            void onBroadcast(String ev, JSONObject d) {
+              String id = d.optString("id", "");
+              if (id.length() == 0 || id.equals(myId) || !on) return;
+              String to = d.optString("to", "");
+              if ("vjoin".equals(ev)) {
+                try { sendB("vhere", new JSONObject().put("to", id)); } catch (Exception e) { }
+                connect(id);
+              } else if ("vhere".equals(ev)) {
+                if (to.equals(myId)) connect(id);
+              } else if ("vleave".equals(ev)) {
+                closePeer(id);
+              } else if ("vsig".equals(ev)) {
+                if (to.equals(myId)) onSig(id, d);
+              }
+            }
+
+            /* ---------- WebRTC ---------- */
+            abstract static class Sdp implements SdpObserver {
+              public void onCreateSuccess(SessionDescription s) { }
+              public void onSetSuccess() { }
+              public void onCreateFailure(String e) { }
+              public void onSetFailure(String e) { }
+            }
+
+            Peer connect(final String id) {
+              Peer ex = peers.get(id);
+              if (ex != null || !on || local == null) return ex;
+              final Peer peer = new Peer();
+              List<PeerConnection.IceServer> ice = new ArrayList<>();
+              ice.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer());
+              ice.add(PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer());
+              PeerConnection.RTCConfiguration cfg = new PeerConnection.RTCConfiguration(ice);
+              cfg.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
+              cfg.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
+              PeerConnection pc = factory.createPeerConnection(cfg, new PeerConnection.Observer() {
+                public void onSignalingChange(PeerConnection.SignalingState s) { }
+                public void onIceConnectionChange(PeerConnection.IceConnectionState s) { }
+                public void onIceConnectionReceivingChange(boolean b) { }
+                public void onIceGatheringChange(PeerConnection.IceGatheringState s) { }
+                public void onIceCandidate(final IceCandidate c) {
+                  h.post(new Runnable() { public void run() {
+                    if (c.sdp == null || c.sdp.length() == 0) return;
+                    try {
+                      JSONObject j = new JSONObject().put("candidate", c.sdp).put("sdpMid", c.sdpMid).put("sdpMLineIndex", c.sdpMLineIndex);
+                      sendB("vsig", new JSONObject().put("to", id).put("ice", j));
+                    } catch (Exception e) { }
+                  }});
+                }
+                public void onIceCandidatesRemoved(IceCandidate[] c) { }
+                public void onAddStream(MediaStream s) { }
+                public void onRemoveStream(MediaStream s) { }
+                public void onDataChannel(DataChannel d) { }
+                public void onRenegotiationNeeded() { }
+                @Override public void onConnectionChange(final PeerConnection.PeerConnectionState s) {
+                  h.post(new Runnable() { public void run() {
+                    peer.st = s.name();
+                    if (s == PeerConnection.PeerConnectionState.FAILED) closePeer(id);
+                    else push();
+                  }});
+                }
+                @Override public void onAddTrack(final RtpReceiver r, MediaStream[] ms) {
+                  h.post(new Runnable() { public void run() {
+                    MediaStreamTrack t = r.track();
+                    if (t instanceof AudioTrack) {
+                      AudioTrack a = (AudioTrack) t;
+                      a.setVolume(vol * 3);
+                      peer.remote.add(a);
+                    }
+                  }});
+                }
+              });
+              if (pc == null) return null;
+              peer.pc = pc;
+              peers.put(id, peer);
+              pc.addTrack(local, Collections.singletonList("s" + myId));
+              if (myId.compareTo(id) < 0) {
+                pc.createOffer(new Sdp() {
+                  @Override public void onCreateSuccess(final SessionDescription sd) {
+                    h.post(new Runnable() { public void run() { setLocalAndSend(id, peer, sd); } });
+                  }
+                }, new MediaConstraints());
+              }
+              push();
+              return peer;
+            }
+
+            void setLocalAndSend(final String id, final Peer peer, final SessionDescription sd) {
+              if (peers.get(id) != peer) return;
+              peer.pc.setLocalDescription(new Sdp() {
+                @Override public void onSetSuccess() {
+                  h.post(new Runnable() { public void run() {
+                    try {
+                      JSONObject j = new JSONObject().put("type", sd.type.canonicalForm()).put("sdp", sd.description);
+                      sendB("vsig", new JSONObject().put("to", id).put("sdp", j));
+                    } catch (Exception e) { }
+                  }});
+                }
+              }, sd);
+            }
+
+            void onSig(final String id, JSONObject d) {
+              Peer peer = peers.get(id);
+              if (peer == null) peer = connect(id);
+              if (peer == null) return;
+              final Peer pr = peer;
+              try {
+                JSONObject s = d.optJSONObject("sdp");
+                JSONObject ic = d.optJSONObject("ice");
+                if (s != null) {
+                  final SessionDescription sd = new SessionDescription(
+                      SessionDescription.Type.fromCanonicalForm(s.getString("type")), s.getString("sdp"));
+                  pr.pc.setRemoteDescription(new Sdp() {
+                    @Override public void onSetSuccess() {
+                      h.post(new Runnable() { public void run() {
+                        if (peers.get(id) != pr) return;
+                        pr.remoteSet = true;
+                        for (IceCandidate c : pr.q) pr.pc.addIceCandidate(c);
+                        pr.q.clear();
+                        if (sd.type == SessionDescription.Type.OFFER) {
+                          pr.pc.createAnswer(new Sdp() {
+                            @Override public void onCreateSuccess(final SessionDescription a) {
+                              h.post(new Runnable() { public void run() { setLocalAndSend(id, pr, a); } });
+                            }
+                          }, new MediaConstraints());
+                        }
+                      }});
+                    }
+                  }, sd);
+                } else if (ic != null) {
+                  IceCandidate c = new IceCandidate(ic.optString("sdpMid", "0"), ic.optInt("sdpMLineIndex", 0), ic.getString("candidate"));
+                  if (pr.remoteSet) pr.pc.addIceCandidate(c); else pr.q.add(c);
+                }
+              } catch (Exception e) { }
+            }
+
+            void closePeer(String id) {
+              Peer p = peers.remove(id);
+              if (p == null) return;
+              try { p.pc.close(); p.pc.dispose(); } catch (Exception e) { }
+              push();
+            }
+
+            /* ---------- Steuerung aus der Oberfläche ---------- */
+            void toggleMute() {
+              h.post(new Runnable() { public void run() {
+                if (!on || local == null) return;
+                muted = !muted;
+                local.setEnabled(!muted);
+                push();
+              }});
+            }
+
+            void setVol(final double v) {
+              h.post(new Runnable() { public void run() {
+                vol = v;
+                for (Peer p : peers.values()) for (AudioTrack a : p.remote) { try { a.setVolume(vol * 3); } catch (Exception e) { } }
+              }});
+            }
+
+            void push() {
+              try {
+                JSONObject o = new JSONObject();
+                o.put("on", on).put("muted", muted).put("status", status).put("room", on ? room : "");
+                JSONArray arr = new JSONArray();
+                if (on) {
+                  arr.put(new JSONObject().put("n", nick).put("me", true));
+                  for (Map.Entry<String, String> e : names.entrySet()) {
+                    if (e.getKey().equals(myId)) continue;
+                    Peer p = peers.get(e.getKey());
+                    arr.put(new JSONObject().put("n", e.getValue()).put("st", p != null ? p.st : "NEW"));
+                  }
+                }
+                o.put("people", arr);
+                lastState = o.toString();
+                Listener l = ui;
+                if (l != null) l.onUpdate(lastState);
+              } catch (Exception e) { }
             }
 
             @Override
             public void onDestroy() {
+              inst = null;
               if (wl != null && wl.isHeld()) wl.release();
-              wl = null;
+              if (wifi != null && wifi.isHeld()) wifi.release();
+              ht.quitSafely();
               super.onDestroy();
             }
 
@@ -236,155 +737,72 @@ jobs:
 
           EOF_X
           base64 -d > app/src/main/assets/index.html <<'EOF_X'
-          PCFET0NUWVBFIGh0bWw+CjxodG1sIGxhbmc9ImRlIj4KPGhlYWQ+CjxtZXRhIGNoYXJzZXQ9InV0Zi04Ij4KPG1ldGEgbmFtZT0i
-          dmlld3BvcnQiIGNvbnRlbnQ9IndpZHRoPWRldmljZS13aWR0aCxpbml0aWFsLXNjYWxlPTEsdmlld3BvcnQtZml0PWNvdmVyIj4K
-          PHRpdGxlPlNjaHJvdHQgU3ByYWNoY2hhdDwvdGl0bGU+CjxtZXRhIG5hbWU9InRoZW1lLWNvbG9yIiBjb250ZW50PSIjMTAxNjI2
-          Ij4KCjxsaW5rIHJlbD0iaWNvbiIgaHJlZj0iaWNvbi0xOTIucG5nIj4KCjxzdHlsZT4KKntib3gtc2l6aW5nOmJvcmRlci1ib3h9
-          Ym9keXttYXJnaW46MDttaW4taGVpZ2h0OjEwMHZoO2JhY2tncm91bmQ6cmFkaWFsLWdyYWRpZW50KGNpcmNsZSBhdCA1MCUgMCUs
-          IzFkMmE0OCwjMGIxMDFjIDcwJSk7Y29sb3I6I2VlZjJmODtmb250OjYwMCAxN3B4IHN5c3RlbS11aSxzYW5zLXNlcmlmO2Rpc3Bs
-          YXk6ZmxleDtmbGV4LWRpcmVjdGlvbjpjb2x1bW47YWxpZ24taXRlbXM6Y2VudGVyO3BhZGRpbmc6Y2FsYygxOHB4ICsgZW52KHNh
-          ZmUtYXJlYS1pbnNldC10b3ApKSAxNnB4IDI0cHh9Cmgxe21hcmdpbjo2cHggMCAycHg7Zm9udC1zaXplOjI4cHh9LnN1YntvcGFj
-          aXR5Oi43O2ZvbnQtc2l6ZToxNHB4O21hcmdpbi1ib3R0b206MThweDt0ZXh0LWFsaWduOmNlbnRlcn0KLmNhcmR7d2lkdGg6bWlu
-          KDQ0MHB4LDEwMCUpO2JhY2tncm91bmQ6IzE0MWMyZWNjO2JvcmRlcjoxcHggc29saWQgI2ZmZmZmZjIyO2JvcmRlci1yYWRpdXM6
-          MThweDtwYWRkaW5nOjE2cHg7bWFyZ2luLWJvdHRvbToxNHB4fQpsYWJlbHtkaXNwbGF5OmJsb2NrO2ZvbnQtc2l6ZToxNHB4O29w
-          YWNpdHk6Ljg7bWFyZ2luOjhweCAwIDRweH1pbnB1dFt0eXBlPXRleHRde3dpZHRoOjEwMCU7Zm9udC1zaXplOjE4cHg7cGFkZGlu
-          ZzoxMHB4O2JvcmRlci1yYWRpdXM6MTBweDtib3JkZXI6MXB4IHNvbGlkICNmZmZmZmYzMztiYWNrZ3JvdW5kOiMwYjEwMWM7Y29s
-          b3I6I2ZmZn0KLnJvd3tkaXNwbGF5OmZsZXg7Z2FwOjhweDtmbGV4LXdyYXA6d3JhcH0ucm93IGJ1dHRvbntmbGV4OjF9CmJ1dHRv
-          bntmb250OjcwMCAxOHB4IHN5c3RlbS11aTtwYWRkaW5nOjE0cHg7Ym9yZGVyLXJhZGl1czoxNHB4O2JvcmRlcjowO2JhY2tncm91
-          bmQ6IzJhMzU1MDtjb2xvcjojZmZmO2N1cnNvcjpwb2ludGVyfWJ1dHRvbjpkaXNhYmxlZHtvcGFjaXR5Oi40NX0KI2NhbGx7d2lk
-          dGg6MTAwJTtmb250LXNpemU6MjJweDtwYWRkaW5nOjE4cHg7YmFja2dyb3VuZDojMTZjNDdmO2NvbG9yOiMwNDE0MGN9I2NhbGwu
-          b257YmFja2dyb3VuZDojZDcyNjFlO2NvbG9yOiNmZmZ9Ci5zZWx7YmFja2dyb3VuZDojMTc2OWZmfSNtdXRlLm17YmFja2dyb3Vu
-          ZDojZmZjNDAwO2NvbG9yOiMxMTF9CiNwZW9wbGUgZGl2e2Rpc3BsYXk6ZmxleDtqdXN0aWZ5LWNvbnRlbnQ6c3BhY2UtYmV0d2Vl
-          bjtwYWRkaW5nOjhweCA0cHg7Ym9yZGVyLWJvdHRvbToxcHggc29saWQgI2ZmZmZmZjE0fSNwZW9wbGUgZGl2Omxhc3QtY2hpbGR7
-          Ym9yZGVyOjB9Ci50YWxre2NvbG9yOiMxNmM0N2Z9I3N0YXR1c3tmb250LXNpemU6MTRweDtvcGFjaXR5Oi44O21hcmdpbi10b3A6
-          OHB4O21pbi1oZWlnaHQ6MjBweH1pbnB1dFt0eXBlPXJhbmdlXXt3aWR0aDoxMDAlfQojaW5zdGFsbHtiYWNrZ3JvdW5kOiNmZmM0
-          MDA7Y29sb3I6IzExMTt3aWR0aDoxMDAlfQo8L3N0eWxlPgo8L2hlYWQ+Cjxib2R5Pgo8aDE+8J+OpCBTY2hyb3R0IFNwcmFjaGNo
-          YXQ8L2gxPgo8ZGl2IGNsYXNzPSJzdWIiPk1pdCBGcmV1bmRlbiByZWRlbiDigJMgYXVjaCB3w6RocmVuZCBkZXMgU3BpZWxzIHVu
-          ZCB3ZW5uIGRhcyBIYW5keSBpbiBlaW5lciBhbmRlcmVuIEFwcCBpc3QuPC9kaXY+CjxidXR0b24gaWQ9Imluc3RhbGwiIGhpZGRl
-          bj7wn5OyIEFscyBBcHAgaW5zdGFsbGllcmVuPC9idXR0b24+CjxkaXYgY2xhc3M9ImNhcmQiPgogPGxhYmVsIGZvcj0ibmljayI+
-          RGVpbiBOYW1lPC9sYWJlbD48aW5wdXQgaWQ9Im5pY2siIHR5cGU9InRleHQiIG1heGxlbmd0aD0iMTQiIHBsYWNlaG9sZGVyPSJO
-          YW1lIj4KIDxsYWJlbD5SYXVtPC9sYWJlbD4KIDxkaXYgY2xhc3M9InJvdyI+PGJ1dHRvbiBpZD0icldvcmxkIiBjbGFzcz0ic2Vs
-          Ij7wn4yNIMOWZmZlbnRsaWNoZSBXZWx0PC9idXR0b24+PGJ1dHRvbiBpZD0ickNvZGUiPvCflJIgRWlnZW5lciBSYXVtPC9idXR0
-          b24+PC9kaXY+CiA8ZGl2IGlkPSJjb2RlQm94IiBoaWRkZW4+PGxhYmVsIGZvcj0iY29kZSI+UmF1bS1Db2RlIChnbGVpY2ggd2ll
-          IGRlaW4gRnJldW5kKTwvbGFiZWw+PGlucHV0IGlkPSJjb2RlIiB0eXBlPSJ0ZXh0IiBtYXhsZW5ndGg9IjEyIiBwbGFjZWhvbGRl
-          cj0iei4gQi4gSlVMMTIzIj48L2Rpdj4KPC9kaXY+CjxkaXYgY2xhc3M9ImNhcmQiPgogPGJ1dHRvbiBpZD0iY2FsbCI+8J+TniBC
-          ZWl0cmV0ZW48L2J1dHRvbj4KIDxkaXYgY2xhc3M9InJvdyIgc3R5bGU9Im1hcmdpbi10b3A6MTBweCI+PGJ1dHRvbiBpZD0ibXV0
-          ZSIgZGlzYWJsZWQ+8J+Ome+4jyBNaWtybyBhbjwvYnV0dG9uPjwvZGl2PgogPGxhYmVsIGZvcj0idm9sIj5MYXV0c3TDpHJrZSBk
-          ZXIgRnJldW5kZTwvbGFiZWw+PGlucHV0IGlkPSJ2b2wiIHR5cGU9InJhbmdlIiBtaW49IjAiIG1heD0iMSIgc3RlcD0iMC4wNSIg
-          dmFsdWU9IjEiPgogPGRpdiBpZD0ic3RhdHVzIj48L2Rpdj4KPC9kaXY+CjxkaXYgY2xhc3M9ImNhcmQiPjxiPkltIFJhdW08L2I+
-          PGRpdiBpZD0icGVvcGxlIj48ZGl2PjxzcGFuIHN0eWxlPSJvcGFjaXR5Oi42Ij5Ob2NoIG5pZW1hbmQ8L3NwYW4+PC9kaXY+PC9k
-          aXY+PC9kaXY+CjxzY3JpcHQgY3Jvc3NvcmlnaW49ImFub255bW91cyIgc3JjPSJodHRwczovL2Nkbi5qc2RlbGl2ci5uZXQvbnBt
-          L0BzdXBhYmFzZS9zdXBhYmFzZS1qc0AyIj48L3NjcmlwdD4KPHNjcmlwdD4KKCgpPT57Y29uc3QgJD1pZD0+ZG9jdW1lbnQuZ2V0
-          RWxlbWVudEJ5SWQoaWQpOwpjb25zdCBTQl9VUkw9J2h0dHBzOi8vaXdobnN0c2x4b2tmbHh3emhldXQuc3VwYWJhc2UuY28nLFNC
-          X0tFWT0nc2JfcHVibGlzaGFibGVfbEV5bWFWZy1uRzlnWWRUUEEzaGNXUV9JUjhUTVkxVyc7CmNvbnN0IG15SWQ9TWF0aC5yYW5k
-          b20oKS50b1N0cmluZygzNikuc2xpY2UoMiwxMCksSUNFPXtpY2VTZXJ2ZXJzOlt7dXJsczpbJ3N0dW46c3R1bi5sLmdvb2dsZS5j
-          b206MTkzMDInLCdzdHVuOnN0dW4xLmwuZ29vZ2xlLmNvbToxOTMwMiddfV19OwpsZXQgc2I9bnVsbCxjaGFuPW51bGwsb25saW5l
-          PWZhbHNlLHN0cmVhbT1udWxsLG9uPWZhbHNlLG11dGVkPWZhbHNlLHJvb21Nb2RlPSd3b3JsZCcsbmVlZFBsYXk9ZmFsc2Usdm9s
-          PSsobG9jYWxTdG9yYWdlLmdldEl0ZW0oJ3NhX3ZvbENhbGwnKXx8MSk7CmNvbnN0IHBjcz1uZXcgTWFwKCksbmFtZXM9bmV3IE1h
-          cCgpOwokKCduaWNrJykudmFsdWU9bG9jYWxTdG9yYWdlLmdldEl0ZW0oJ3NhX25pY2snKXx8Jyc7JCgndm9sJykudmFsdWU9TWF0
-          aC5taW4oMSx2b2wpOyQoJ2NvZGUnKS52YWx1ZT1sb2NhbFN0b3JhZ2UuZ2V0SXRlbSgnc2FfdmNvZGUnKXx8Jyc7CmNvbnN0IHN0
-          YXR1cz10PT4kKCdzdGF0dXMnKS50ZXh0Q29udGVudD10Owpjb25zdCBzZW5kPShldmVudCxwYXlsb2FkKT0+e2lmKG9ubGluZSlj
-          aGFuLnNlbmQoe3R5cGU6J2Jyb2FkY2FzdCcsZXZlbnQscGF5bG9hZDpPYmplY3QuYXNzaWduKHtpZDpteUlkfSxwYXlsb2FkKX0p
-          fTsKZnVuY3Rpb24gcGVvcGxlKCl7Y29uc3QgYm94PSQoJ3Blb3BsZScpO2JveC5pbm5lckhUTUw9Jyc7Y29uc3QgbGlzdD1bLi4u
-          bmFtZXMuZW50cmllcygpXTtpZighbGlzdC5sZW5ndGgpe2JveC5pbm5lckhUTUw9JzxkaXY+PHNwYW4gc3R5bGU9Im9wYWNpdHk6
-          LjYiPk5vY2ggbmllbWFuZDwvc3Bhbj48L2Rpdj4nO3JldHVybn0KIGZvcihjb25zdCBbaWQsbl0gb2YgbGlzdCl7Y29uc3QgZD1k
-          b2N1bWVudC5jcmVhdGVFbGVtZW50KCdkaXYnKSxhPWRvY3VtZW50LmNyZWF0ZUVsZW1lbnQoJ3NwYW4nKSxiPWRvY3VtZW50LmNy
-          ZWF0ZUVsZW1lbnQoJ3NwYW4nKTthLnRleHRDb250ZW50PW4rKGlkPT09bXlJZD8nIChkdSknOicnKTtjb25zdCBjPXBjcy5nZXQo
-          aWQpO2IudGV4dENvbnRlbnQ9aWQ9PT1teUlkPyhtdXRlZD8n8J+Uhyc6J/CfjpnvuI8nKTpjJiZjLnBjLmNvbm5lY3Rpb25TdGF0
-          ZT09PSdjb25uZWN0ZWQnPyfwn5SKIHZlcmJ1bmRlbic6J+KApiB2ZXJiaW5kZXQnO2lmKGMmJmMucGMuY29ubmVjdGlvblN0YXRl
-          PT09J2Nvbm5lY3RlZCcpYi5jbGFzc05hbWU9J3RhbGsnO2QuYXBwZW5kKGEsYik7Ym94LmFwcGVuZENoaWxkKGQpfX0KZnVuY3Rp
-          b24gdkNsb3NlKGlkKXtjb25zdCBjPXBjcy5nZXQoaWQpO2lmKCFjKXJldHVybjt0cnl7Yy5wYy5jbG9zZSgpfWNhdGNoKGUpe31p
-          ZihjLmF1ZGlvKXtjLmF1ZGlvLnNyY09iamVjdD1udWxsO2MuYXVkaW8ucmVtb3ZlKCl9cGNzLmRlbGV0ZShpZCk7cGVvcGxlKCl9
-          CmZ1bmN0aW9uIHZDb25uZWN0KGlkKXtpZighb258fHBjcy5oYXMoaWQpfHxpZD09PW15SWQpcmV0dXJuIHBjcy5nZXQoaWQpO2Nv
-          bnN0IHBjPW5ldyBSVENQZWVyQ29ubmVjdGlvbihJQ0UpLGM9e3BjLHE6W10sYXVkaW86bnVsbH07cGNzLnNldChpZCxjKTsKIHN0
-          cmVhbS5nZXRUcmFja3MoKS5mb3JFYWNoKHQ9PnBjLmFkZFRyYWNrKHQsc3RyZWFtKSk7CiBwYy5vbmljZWNhbmRpZGF0ZT1lPT57
-          aWYoZS5jYW5kaWRhdGUpc2VuZCgndnNpZycse3RvOmlkLGljZTplLmNhbmRpZGF0ZS50b0pTT04oKX0pfTsKIHBjLm9udHJhY2s9
-          ZT0+e2lmKCFjLmF1ZGlvKXtjLmF1ZGlvPWRvY3VtZW50LmNyZWF0ZUVsZW1lbnQoJ2F1ZGlvJyk7Yy5hdWRpby5hdXRvcGxheT10
-          cnVlO2MuYXVkaW8uc2V0QXR0cmlidXRlKCdwbGF5c2lubGluZScsJycpO2RvY3VtZW50LmJvZHkuYXBwZW5kQ2hpbGQoYy5hdWRp
-          byl9Yy5hdWRpby5zcmNPYmplY3Q9ZS5zdHJlYW1zWzBdO2MuYXVkaW8udm9sdW1lPXZvbDtjLmF1ZGlvLnBsYXkoKS5jYXRjaCgo
-          KT0+e25lZWRQbGF5PXRydWU7c3RhdHVzKCdUaXBwZSBlaW5tYWwgYXVmIGRlbiBCaWxkc2NoaXJtIGbDvHIgZGVuIFRvbicpfSl9
-          OwogcGMub25jb25uZWN0aW9uc3RhdGVjaGFuZ2U9KCk9PntwZW9wbGUoKTtpZihbJ2ZhaWxlZCcsJ2Nsb3NlZCddLmluY2x1ZGVz
-          KHBjLmNvbm5lY3Rpb25TdGF0ZSkpdkNsb3NlKGlkKX07CiBpZihteUlkPGlkKXBjLmNyZWF0ZU9mZmVyKCkudGhlbihvPT5wYy5z
-          ZXRMb2NhbERlc2NyaXB0aW9uKG8pKS50aGVuKCgpPT5zZW5kKCd2c2lnJyx7dG86aWQsc2RwOnBjLmxvY2FsRGVzY3JpcHRpb24u
-          dG9KU09OKCl9KSkuY2F0Y2goKCk9Pnt9KTsKIHBlb3BsZSgpO3JldHVybiBjfQphc3luYyBmdW5jdGlvbiBvblZzaWcocCl7aWYo
-          IW9ufHwhcHx8cC50byE9PW15SWR8fHR5cGVvZiBwLmlkIT09J3N0cmluZycpcmV0dXJuO2NvbnN0IGM9cGNzLmdldChwLmlkKXx8
-          dkNvbm5lY3QocC5pZCk7aWYoIWMpcmV0dXJuO2NvbnN0IHBjPWMucGM7CiB0cnl7aWYocC5zZHApe2F3YWl0IHBjLnNldFJlbW90
-          ZURlc2NyaXB0aW9uKHAuc2RwKTtmb3IoY29uc3QgcSBvZiBjLnEpYXdhaXQgcGMuYWRkSWNlQ2FuZGlkYXRlKHEpO2MucT1bXTtp
-          ZihwLnNkcC50eXBlPT09J29mZmVyJyl7YXdhaXQgcGMuc2V0TG9jYWxEZXNjcmlwdGlvbihhd2FpdCBwYy5jcmVhdGVBbnN3ZXIo
-          KSk7c2VuZCgndnNpZycse3RvOnAuaWQsc2RwOnBjLmxvY2FsRGVzY3JpcHRpb24udG9KU09OKCl9KX19ZWxzZSBpZihwLmljZSl7
-          aWYocGMucmVtb3RlRGVzY3JpcHRpb24pYXdhaXQgcGMuYWRkSWNlQ2FuZGlkYXRlKHAuaWNlKTtlbHNlIGMucS5wdXNoKHAuaWNl
-          KX19Y2F0Y2goZSl7fX0KZnVuY3Rpb24gc2Vzc2lvbihhY3RpdmUpe3RyeXtpZih3aW5kb3cuQW5kcm9pZClBbmRyb2lkLmNhbGwo
-          ISFhY3RpdmUpfWNhdGNoKGUpe310cnl7aWYoISgnbWVkaWFTZXNzaW9uJyBpbiBuYXZpZ2F0b3IpKXJldHVybjtpZighYWN0aXZl
-          KXtuYXZpZ2F0b3IubWVkaWFTZXNzaW9uLnBsYXliYWNrU3RhdGU9J25vbmUnO25hdmlnYXRvci5tZWRpYVNlc3Npb24ubWV0YWRh
-          dGE9bnVsbDtyZXR1cm59CiBuYXZpZ2F0b3IubWVkaWFTZXNzaW9uLm1ldGFkYXRhPW5ldyBNZWRpYU1ldGFkYXRhKHt0aXRsZTon
-          U3ByYWNoY2hhdCBsw6R1ZnQnLGFydGlzdDonU2Nocm90dCBBcmVuYScsYWxidW06JCgnbmljaycpLnZhbHVlfHwnU3BpZWxlcics
-          YXJ0d29yazpbe3NyYzonaWNvbi01MTIucG5nJyxzaXplczonNTEyeDUxMicsdHlwZTonaW1hZ2UvcG5nJ31dfSk7bmF2aWdhdG9y
-          Lm1lZGlhU2Vzc2lvbi5wbGF5YmFja1N0YXRlPSdwbGF5aW5nJzsKIG5hdmlnYXRvci5tZWRpYVNlc3Npb24uc2V0QWN0aW9uSGFu
-          ZGxlcigncGF1c2UnLHRvZ2dsZU11dGUpO25hdmlnYXRvci5tZWRpYVNlc3Npb24uc2V0QWN0aW9uSGFuZGxlcignc3RvcCcsaGFu
-          Z3VwKX1jYXRjaChlKXt9fQpmdW5jdGlvbiBjaGFubmVsTmFtZSgpe2lmKHJvb21Nb2RlPT09J3dvcmxkJylyZXR1cm4nc2Nocm90
-          dC13b3JsZCc7Y29uc3QgYz0kKCdjb2RlJykudmFsdWUudHJpbSgpLnRvVXBwZXJDYXNlKCkucmVwbGFjZSgvW15BLVowLTldL2cs
-          JycpO3JldHVybiBjPydzY2hyb3R0LXZvaWNlLScrYzpudWxsfQphc3luYyBmdW5jdGlvbiBqb2luKCl7Y29uc3QgbmFtZT1jaGFu
-          bmVsTmFtZSgpO2lmKCFuYW1lKXtzdGF0dXMoJ0JpdHRlIGVpbmVuIFJhdW0tQ29kZSBlaW5nZWJlbicpO3JldHVybn1pZighd2lu
-          ZG93LnN1cGFiYXNlKXtzdGF0dXMoJ1N1cGFiYXNlIGtvbm50ZSBuaWNodCBnZWxhZGVuIHdlcmRlbiAoSW50ZXJuZXQ/KScpO3Jl
-          dHVybn0KIGNvbnN0IG5pY2s9KCQoJ25pY2snKS52YWx1ZS50cmltKCl8fCdTcGllbGVyJykuc2xpY2UoMCwxNCk7bG9jYWxTdG9y
-          YWdlLnNldEl0ZW0oJ3NhX25pY2snLG5pY2spO2xvY2FsU3RvcmFnZS5zZXRJdGVtKCdzYV92Y29kZScsJCgnY29kZScpLnZhbHVl
-          KTsKIHRyeXtzdHJlYW09YXdhaXQgbmF2aWdhdG9yLm1lZGlhRGV2aWNlcy5nZXRVc2VyTWVkaWEoe2F1ZGlvOntlY2hvQ2FuY2Vs
-          bGF0aW9uOnRydWUsbm9pc2VTdXBwcmVzc2lvbjp0cnVlLGF1dG9HYWluQ29udHJvbDp0cnVlLGNoYW5uZWxDb3VudDoxfX0pfWNh
-          dGNoKGUpe3N0YXR1cygnS2VpbiBNaWtyb2Zvbi1adWdyaWZmOiAnKyhlLm5hbWV8fGUpKTtyZXR1cm59CiBvbj10cnVlO211dGVk
-          PWZhbHNlO3NiPXNifHx3aW5kb3cuc3VwYWJhc2UuY3JlYXRlQ2xpZW50KFNCX1VSTCxTQl9LRVkpO3N0YXR1cygnVmVyYmluZGUg
-          4oCmJyk7CiBjb25zdCBtaW5lPWNoYW49c2IuY2hhbm5lbChuYW1lLHtjb25maWc6e2Jyb2FkY2FzdDp7c2VsZjpmYWxzZX0scHJl
-          c2VuY2U6e2tleTpteUlkfX19KTsKIGNoYW4ub24oJ2Jyb2FkY2FzdCcse2V2ZW50Oid2c2lnJ30sKHtwYXlsb2FkOnB9KT0+b25W
-          c2lnKHApKQogIC5vbignYnJvYWRjYXN0Jyx7ZXZlbnQ6J3Zqb2luJ30sKHtwYXlsb2FkOnB9KT0+e2lmKG9uJiZwJiZwLmlkIT09
-          bXlJZCl7c2VuZCgndmhlcmUnLHt0bzpwLmlkfSk7dkNvbm5lY3QocC5pZCl9fSkKICAub24oJ2Jyb2FkY2FzdCcse2V2ZW50Oid2
-          aGVyZSd9LCh7cGF5bG9hZDpwfSk9PntpZihvbiYmcCYmcC50bz09PW15SWQpdkNvbm5lY3QocC5pZCl9KQogIC5vbignYnJvYWRj
-          YXN0Jyx7ZXZlbnQ6J3ZsZWF2ZSd9LCh7cGF5bG9hZDpwfSk9PntpZihwJiZ0eXBlb2YgcC5pZD09PSdzdHJpbmcnKXZDbG9zZShw
-          LmlkKX0pCiAgLm9uKCdwcmVzZW5jZScse2V2ZW50OidzeW5jJ30sKCk9Pntjb25zdCBzdD1jaGFuLnByZXNlbmNlU3RhdGUoKTtu
-          YW1lcy5jbGVhcigpO2Zvcihjb25zdCBrIGluIHN0KW5hbWVzLnNldChrLFN0cmluZyhzdFtrXVswXSYmc3Rba11bMF0ubnx8J1Nw
-          aWVsZXInKS5zbGljZSgwLDE0KSk7cGVvcGxlKCl9KQogIC5zdWJzY3JpYmUocz0+e2lmKGNoYW4hPT1taW5lKXJldHVybjtvbmxp
-          bmU9cz09PSdTVUJTQ1JJQkVEJztpZihvbmxpbmUpe2NoYW4udHJhY2soe246bmljayxhcHA6MX0pO3NlbmQoJ3Zqb2luJyx7fSk7
-          c3RhdHVzKCdWZXJidW5kZW4gwrcgS29wZmjDtnJlciBlbXBmb2hsZW4nKX1lbHNle3N0YXR1cygnVmVyYmluZHVuZzogJytzKTtp
-          ZihvbiYmWydDTE9TRUQnLCdDSEFOTkVMX0VSUk9SJywnVElNRURfT1VUJ10uaW5jbHVkZXMocykpc2V0VGltZW91dCgoKT0+e2lm
-          KG9uJiZjaGFuPT09bWluZSYmIW9ubGluZSlyZWpvaW4oKX0sMzAwMCl9fSk7CiAkKCdjYWxsJykudGV4dENvbnRlbnQ9J/Cfk7Qg
-          QXVmbGVnZW4nOyQoJ2NhbGwnKS5jbGFzc0xpc3QuYWRkKCdvbicpOyQoJ211dGUnKS5kaXNhYmxlZD1mYWxzZTt1aSgpO3Nlc3Np
-          b24odHJ1ZSl9CmZ1bmN0aW9uIHJlam9pbigpe2lmKGNoYW4pe3NiLnJlbW92ZUNoYW5uZWwoY2hhbik7Y2hhbj1udWxsfW9ubGlu
-          ZT1mYWxzZTtjb25zdCBzPXN0cmVhbTtvbj1mYWxzZTtzdHJlYW09cztvbj10cnVlO2NvbnN0IG5hbWU9Y2hhbm5lbE5hbWUoKSxu
-          aWNrPSgkKCduaWNrJykudmFsdWUudHJpbSgpfHwnU3BpZWxlcicpLnNsaWNlKDAsMTQpLG1pbmU9Y2hhbj1zYi5jaGFubmVsKG5h
-          bWUse2NvbmZpZzp7YnJvYWRjYXN0OntzZWxmOmZhbHNlfSxwcmVzZW5jZTp7a2V5Om15SWR9fX0pOwogY2hhbi5vbignYnJvYWRj
-          YXN0Jyx7ZXZlbnQ6J3ZzaWcnfSwoe3BheWxvYWQ6cH0pPT5vblZzaWcocCkpLm9uKCdicm9hZGNhc3QnLHtldmVudDondmpvaW4n
-          fSwoe3BheWxvYWQ6cH0pPT57aWYob24mJnAmJnAuaWQhPT1teUlkKXtzZW5kKCd2aGVyZScse3RvOnAuaWR9KTt2Q29ubmVjdChw
-          LmlkKX19KS5vbignYnJvYWRjYXN0Jyx7ZXZlbnQ6J3ZoZXJlJ30sKHtwYXlsb2FkOnB9KT0+e2lmKG9uJiZwJiZwLnRvPT09bXlJ
-          ZCl2Q29ubmVjdChwLmlkKX0pLm9uKCdicm9hZGNhc3QnLHtldmVudDondmxlYXZlJ30sKHtwYXlsb2FkOnB9KT0+e2lmKHApdkNs
-          b3NlKHAuaWQpfSkKICAub24oJ3ByZXNlbmNlJyx7ZXZlbnQ6J3N5bmMnfSwoKT0+e2NvbnN0IHN0PWNoYW4ucHJlc2VuY2VTdGF0
-          ZSgpO25hbWVzLmNsZWFyKCk7Zm9yKGNvbnN0IGsgaW4gc3QpbmFtZXMuc2V0KGssU3RyaW5nKHN0W2tdWzBdJiZzdFtrXVswXS5u
-          fHwnU3BpZWxlcicpLnNsaWNlKDAsMTQpKTtwZW9wbGUoKX0pCiAgLnN1YnNjcmliZShzPT57aWYoY2hhbiE9PW1pbmUpcmV0dXJu
-          O29ubGluZT1zPT09J1NVQlNDUklCRUQnO2lmKG9ubGluZSl7Y2hhbi50cmFjayh7bjpuaWNrLGFwcDoxfSk7c2VuZCgndmpvaW4n
-          LHt9KTtzdGF0dXMoJ1dpZWRlciB2ZXJidW5kZW4nKX19KX0KZnVuY3Rpb24gaGFuZ3VwKCl7aWYoIW9uKXJldHVybjtzZW5kKCd2
-          bGVhdmUnLHt9KTtvbj1mYWxzZTtmb3IoY29uc3QgaWQgb2YgWy4uLnBjcy5rZXlzKCldKXZDbG9zZShpZCk7aWYoc3RyZWFtKXN0
-          cmVhbS5nZXRUcmFja3MoKS5mb3JFYWNoKHQ9PnQuc3RvcCgpKTtzdHJlYW09bnVsbDtpZihjaGFuKXtzYi5yZW1vdmVDaGFubmVs
-          KGNoYW4pO2NoYW49bnVsbH1vbmxpbmU9ZmFsc2U7bmFtZXMuY2xlYXIoKTtwZW9wbGUoKTsKICQoJ2NhbGwnKS50ZXh0Q29udGVu
-          dD0n8J+TniBCZWl0cmV0ZW4nOyQoJ2NhbGwnKS5jbGFzc0xpc3QucmVtb3ZlKCdvbicpOyQoJ211dGUnKS5kaXNhYmxlZD10cnVl
-          O3N0YXR1cygnQXVmZ2VsZWd0Jyk7c2Vzc2lvbihmYWxzZSl9CmZ1bmN0aW9uIHRvZ2dsZU11dGUoKXtpZighb24pcmV0dXJuO211
-          dGVkPSFtdXRlZDtzdHJlYW0uZ2V0QXVkaW9UcmFja3MoKS5mb3JFYWNoKHQ9PnQuZW5hYmxlZD0hbXV0ZWQpO3VpKCk7cGVvcGxl
-          KCl9CmZ1bmN0aW9uIHVpKCl7JCgnbXV0ZScpLnRleHRDb250ZW50PW11dGVkPyfwn5SHIFN0dW1tZ2VzY2hhbHRldCc6J/Cfjpnv
-          uI8gTWlrcm8gYW4nOyQoJ211dGUnKS5jbGFzc0xpc3QudG9nZ2xlKCdtJyxtdXRlZCl9CiQoJ2NhbGwnKS5vbmNsaWNrPSgpPT5v
-          bj9oYW5ndXAoKTpqb2luKCk7JCgnbXV0ZScpLm9uY2xpY2s9dG9nZ2xlTXV0ZTsKJCgncldvcmxkJykub25jbGljaz0oKT0+e2lm
-          KG9uKXJldHVybjtyb29tTW9kZT0nd29ybGQnOyQoJ3JXb3JsZCcpLmNsYXNzTGlzdC5hZGQoJ3NlbCcpOyQoJ3JDb2RlJykuY2xh
-          c3NMaXN0LnJlbW92ZSgnc2VsJyk7JCgnY29kZUJveCcpLmhpZGRlbj10cnVlfTsKJCgnckNvZGUnKS5vbmNsaWNrPSgpPT57aWYo
-          b24pcmV0dXJuO3Jvb21Nb2RlPSdjb2RlJzskKCdyQ29kZScpLmNsYXNzTGlzdC5hZGQoJ3NlbCcpOyQoJ3JXb3JsZCcpLmNsYXNz
-          TGlzdC5yZW1vdmUoJ3NlbCcpOyQoJ2NvZGVCb3gnKS5oaWRkZW49ZmFsc2V9OwokKCd2b2wnKS5vbmlucHV0PSgpPT57dm9sPSsk
-          KCd2b2wnKS52YWx1ZTtsb2NhbFN0b3JhZ2Uuc2V0SXRlbSgnc2Ffdm9sQ2FsbCcsdm9sKTtmb3IoY29uc3QgYyBvZiBwY3MudmFs
-          dWVzKCkpaWYoYy5hdWRpbyljLmF1ZGlvLnZvbHVtZT12b2x9Owpmb3IoY29uc3QgZXYgb2YgWydwb2ludGVyZG93bicsJ3RvdWNo
-          ZW5kJ10pZG9jdW1lbnQuYWRkRXZlbnRMaXN0ZW5lcihldiwoKT0+e2lmKCFuZWVkUGxheSlyZXR1cm47bmVlZFBsYXk9ZmFsc2U7
-          Zm9yKGNvbnN0IGMgb2YgcGNzLnZhbHVlcygpKWlmKGMuYXVkaW8pYy5hdWRpby5wbGF5KCkuY2F0Y2goKCk9PntuZWVkUGxheT10
-          cnVlfSl9LHtwYXNzaXZlOnRydWV9KTsKZG9jdW1lbnQuYWRkRXZlbnRMaXN0ZW5lcigndmlzaWJpbGl0eWNoYW5nZScsKCk9Pntp
-          Zihkb2N1bWVudC52aXNpYmlsaXR5U3RhdGU9PT0ndmlzaWJsZScmJm9uKXtmb3IoY29uc3QgYyBvZiBwY3MudmFsdWVzKCkpaWYo
-          Yy5hdWRpbyYmYy5hdWRpby5wYXVzZWQpYy5hdWRpby5wbGF5KCkuY2F0Y2goKCk9PntuZWVkUGxheT10cnVlfSk7c2V0VGltZW91
-          dCgoKT0+e2lmKG9uJiYhb25saW5lKXJlam9pbigpO2Vsc2UgaWYob24pc2VuZCgndmpvaW4nLHt9KX0sMTIwMCl9fSk7CmFkZEV2
-          ZW50TGlzdGVuZXIoJ3BhZ2VoaWRlJywoKT0+e2lmKG9uKXNlbmQoJ3ZsZWF2ZScse30pfSk7Ci8qIEluc3RhbGxpZXJlbiBhbHMg
-          QXBwICovCmxldCBkZWZlcnJlZD1udWxsO2FkZEV2ZW50TGlzdGVuZXIoJ2JlZm9yZWluc3RhbGxwcm9tcHQnLGU9PntlLnByZXZl
-          bnREZWZhdWx0KCk7ZGVmZXJyZWQ9ZTskKCdpbnN0YWxsJykuaGlkZGVuPWZhbHNlfSk7CiQoJ2luc3RhbGwnKS5vbmNsaWNrPWFz
-          eW5jKCk9PntpZighZGVmZXJyZWQpcmV0dXJuO2RlZmVycmVkLnByb21wdCgpO2F3YWl0IGRlZmVycmVkLnVzZXJDaG9pY2U7ZGVm
-          ZXJyZWQ9bnVsbDskKCdpbnN0YWxsJykuaGlkZGVuPXRydWV9OwoKfSkoKTsKPC9zY3JpcHQ+CjwvYm9keT4KPC9odG1sPgo=
+          PCFET0NUWVBFIGh0bWw+PGh0bWwgbGFuZz0iZGUiPjxoZWFkPjxtZXRhIGNoYXJzZXQ9InV0Zi04Ij48bWV0YSBuYW1lPSJ2aWV3
+          cG9ydCIgY29udGVudD0id2lkdGg9ZGV2aWNlLXdpZHRoLGluaXRpYWwtc2NhbGU9MSx2aWV3cG9ydC1maXQ9Y292ZXIiPjx0aXRs
+          ZT5TcHJhY2hjaGF0PC90aXRsZT48c3R5bGU+Cip7Ym94LXNpemluZzpib3JkZXItYm94fWJvZHl7bWFyZ2luOjA7bWluLWhlaWdo
+          dDoxMDB2aDtiYWNrZ3JvdW5kOnJhZGlhbC1ncmFkaWVudChjaXJjbGUgYXQgNTAlIDAlLCMxZDJhNDgsIzBiMTAxYyA3MCUpO2Nv
+          bG9yOiNlZWYyZjg7Zm9udDo2MDAgMTdweCBzeXN0ZW0tdWksc2Fucy1zZXJpZjtkaXNwbGF5OmZsZXg7ZmxleC1kaXJlY3Rpb246
+          Y29sdW1uO2FsaWduLWl0ZW1zOmNlbnRlcjtwYWRkaW5nOmNhbGMoMThweCArIGVudihzYWZlLWFyZWEtaW5zZXQtdG9wKSkgMTZw
+          eCAyNHB4fQpoMXttYXJnaW46NnB4IDAgMnB4O2ZvbnQtc2l6ZToyOHB4fS5zdWJ7b3BhY2l0eTouNztmb250LXNpemU6MTRweDtt
+          YXJnaW4tYm90dG9tOjE4cHg7dGV4dC1hbGlnbjpjZW50ZXJ9Ci5jYXJke3dpZHRoOm1pbig0NDBweCwxMDAlKTtiYWNrZ3JvdW5k
+          OiMxNDFjMmVjYztib3JkZXI6MXB4IHNvbGlkICNmZmZmZmYyMjtib3JkZXItcmFkaXVzOjE4cHg7cGFkZGluZzoxNnB4O21hcmdp
+          bi1ib3R0b206MTRweH0KbGFiZWx7ZGlzcGxheTpibG9jaztmb250LXNpemU6MTRweDtvcGFjaXR5Oi44O21hcmdpbjo4cHggMCA0
+          cHh9aW5wdXRbdHlwZT10ZXh0XXt3aWR0aDoxMDAlO2ZvbnQtc2l6ZToxOHB4O3BhZGRpbmc6MTBweDtib3JkZXItcmFkaXVzOjEw
+          cHg7Ym9yZGVyOjFweCBzb2xpZCAjZmZmZmZmMzM7YmFja2dyb3VuZDojMGIxMDFjO2NvbG9yOiNmZmZ9Ci5yb3d7ZGlzcGxheTpm
+          bGV4O2dhcDo4cHg7ZmxleC13cmFwOndyYXB9LnJvdyBidXR0b257ZmxleDoxfQpidXR0b257Zm9udDo3MDAgMThweCBzeXN0ZW0t
+          dWk7cGFkZGluZzoxNHB4O2JvcmRlci1yYWRpdXM6MTRweDtib3JkZXI6MDtiYWNrZ3JvdW5kOiMyYTM1NTA7Y29sb3I6I2ZmZjtj
+          dXJzb3I6cG9pbnRlcn1idXR0b246ZGlzYWJsZWR7b3BhY2l0eTouNDV9CiNjYWxse3dpZHRoOjEwMCU7Zm9udC1zaXplOjIycHg7
+          cGFkZGluZzoxOHB4O2JhY2tncm91bmQ6IzE2YzQ3Zjtjb2xvcjojMDQxNDBjfSNjYWxsLm9ue2JhY2tncm91bmQ6I2Q3MjYxZTtj
+          b2xvcjojZmZmfQouc2Vse2JhY2tncm91bmQ6IzE3NjlmZn0jbXV0ZS5te2JhY2tncm91bmQ6I2ZmYzQwMDtjb2xvcjojMTExfQoj
+          cGVvcGxlIGRpdntkaXNwbGF5OmZsZXg7anVzdGlmeS1jb250ZW50OnNwYWNlLWJldHdlZW47cGFkZGluZzo4cHggNHB4O2JvcmRl
+          ci1ib3R0b206MXB4IHNvbGlkICNmZmZmZmYxNH0jcGVvcGxlIGRpdjpsYXN0LWNoaWxke2JvcmRlcjowfQoudGFsa3tjb2xvcjoj
+          MTZjNDdmfSNzdGF0dXN7Zm9udC1zaXplOjE0cHg7b3BhY2l0eTouODttYXJnaW4tdG9wOjhweDttaW4taGVpZ2h0OjIwcHh9aW5w
+          dXRbdHlwZT1yYW5nZV17d2lkdGg6MTAwJX0KI2luc3RhbGx7YmFja2dyb3VuZDojZmZjNDAwO2NvbG9yOiMxMTE7d2lkdGg6MTAw
+          JX0KPC9zdHlsZT48L2hlYWQ+Cjxib2R5Pgo8aDE+8J+OpCBTY2hyb3R0IFNwcmFjaGNoYXQ8L2gxPgo8ZGl2IGNsYXNzPSJzdWIi
+          Pk1pdCBGcmV1bmRlbiByZWRlbiDigJMgYXVjaCB3w6RocmVuZCBkZXMgU3BpZWxzIHVuZCB3ZW5uIGRhcyBIYW5keSBpbiBlaW5l
+          ciBhbmRlcmVuIEFwcCBpc3QuPC9kaXY+Cgo8ZGl2IGNsYXNzPSJjYXJkIj4KIDxsYWJlbCBmb3I9Im5pY2siPkRlaW4gTmFtZTwv
+          bGFiZWw+PGlucHV0IGlkPSJuaWNrIiB0eXBlPSJ0ZXh0IiBtYXhsZW5ndGg9IjE0IiBwbGFjZWhvbGRlcj0iTmFtZSI+CiA8bGFi
+          ZWw+UmF1bTwvbGFiZWw+CiA8ZGl2IGNsYXNzPSJyb3ciPjxidXR0b24gaWQ9InJXb3JsZCIgY2xhc3M9InNlbCI+8J+MjSDDlmZm
+          ZW50bGljaGUgV2VsdDwvYnV0dG9uPjxidXR0b24gaWQ9InJDb2RlIj7wn5SSIEVpZ2VuZXIgUmF1bTwvYnV0dG9uPjwvZGl2Pgog
+          PGRpdiBpZD0iY29kZUJveCIgaGlkZGVuPjxsYWJlbCBmb3I9ImNvZGUiPlJhdW0tQ29kZSAoZ2xlaWNoIHdpZSBkZWluIEZyZXVu
+          ZCk8L2xhYmVsPjxpbnB1dCBpZD0iY29kZSIgdHlwZT0idGV4dCIgbWF4bGVuZ3RoPSIxMiIgcGxhY2Vob2xkZXI9InouIEIuIEpV
+          TDEyMyI+PC9kaXY+CjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIj4KIDxidXR0b24gaWQ9ImNhbGwiPvCfk54gQmVpdHJldGVuPC9i
+          dXR0b24+CiA8ZGl2IGNsYXNzPSJyb3ciIHN0eWxlPSJtYXJnaW4tdG9wOjEwcHgiPjxidXR0b24gaWQ9Im11dGUiIGRpc2FibGVk
+          PvCfjpnvuI8gTWlrcm8gYW48L2J1dHRvbj48L2Rpdj4KIDxsYWJlbCBmb3I9InZvbCI+TGF1dHN0w6Rya2UgZGVyIEZyZXVuZGU8
+          L2xhYmVsPjxpbnB1dCBpZD0idm9sIiB0eXBlPSJyYW5nZSIgbWluPSIwIiBtYXg9IjEiIHN0ZXA9IjAuMDUiIHZhbHVlPSIxIj4K
+          IDxkaXYgaWQ9InN0YXR1cyI+PC9kaXY+CjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIj48Yj5JbSBSYXVtPC9iPjxkaXYgaWQ9InBl
+          b3BsZSI+PGRpdj48c3BhbiBzdHlsZT0ib3BhY2l0eTouNiI+Tm9jaCBuaWVtYW5kPC9zcGFuPjwvZGl2PjwvZGl2PjwvZGl2Pgo8
+          c2NyaXB0PgooKCk9Pntjb25zdCAkPWlkPT5kb2N1bWVudC5nZXRFbGVtZW50QnlJZChpZCksQT13aW5kb3cuQW5kcm9pZDtsZXQg
+          cm9vbU1vZGU9J3dvcmxkJyxvbj1mYWxzZTsKdHJ5eyQoJ25pY2snKS52YWx1ZT1sb2NhbFN0b3JhZ2UuZ2V0SXRlbSgnc2Ffbmlj
+          aycpfHwnJzskKCdjb2RlJykudmFsdWU9bG9jYWxTdG9yYWdlLmdldEl0ZW0oJ3NhX3Zjb2RlJyl8fCcnOyQoJ3ZvbCcpLnZhbHVl
+          PWxvY2FsU3RvcmFnZS5nZXRJdGVtKCdzYV92b2xDYWxsJyl8fDF9Y2F0Y2goZSl7fQpjb25zdCByb29tPSgpPT57aWYocm9vbU1v
+          ZGU9PT0nd29ybGQnKXJldHVybidzY2hyb3R0LXdvcmxkJztjb25zdCBjPSQoJ2NvZGUnKS52YWx1ZS50cmltKCkudG9VcHBlckNh
+          c2UoKS5yZXBsYWNlKC9bXkEtWjAtOV0vZywnJyk7cmV0dXJuIGM/J3NjaHJvdHQtdm9pY2UtJytjOicnfTsKd2luZG93LnZjVXBk
+          YXRlPXM9Pntvbj0hIXMub247JCgnc3RhdHVzJykudGV4dENvbnRlbnQ9cy5zdGF0dXN8fCcnOyQoJ2NhbGwnKS50ZXh0Q29udGVu
+          dD1vbj8n8J+TtCBBdWZsZWdlbic6J/Cfk54gQmVpdHJldGVuJzskKCdjYWxsJykuY2xhc3NMaXN0LnRvZ2dsZSgnb24nLG9uKTsK
+          ICQoJ211dGUnKS5kaXNhYmxlZD0hb247JCgnbXV0ZScpLnRleHRDb250ZW50PXMubXV0ZWQ/J/CflIcgU3R1bW1nZXNjaGFsdGV0
+          Jzon8J+Ome+4jyBNaWtybyBhbic7JCgnbXV0ZScpLmNsYXNzTGlzdC50b2dnbGUoJ20nLCEhcy5tdXRlZCk7CiBpZihzLnJvb20m
+          JnMucm9vbSE9PSdzY2hyb3R0LXdvcmxkJyl7cm9vbU1vZGU9J2NvZGUnOyQoJ3JDb2RlJykuY2xhc3NMaXN0LmFkZCgnc2VsJyk7
+          JCgncldvcmxkJykuY2xhc3NMaXN0LnJlbW92ZSgnc2VsJyk7JCgnY29kZUJveCcpLmhpZGRlbj1mYWxzZX0KIGNvbnN0IGJveD0k
+          KCdwZW9wbGUnKTtib3guaW5uZXJIVE1MPScnO2NvbnN0IGxpc3Q9cy5wZW9wbGV8fFtdO2lmKCFsaXN0Lmxlbmd0aCl7Ym94Lmlu
+          bmVySFRNTD0nPGRpdj48c3BhbiBzdHlsZT0ib3BhY2l0eTouNiI+Tm9jaCBuaWVtYW5kPC9zcGFuPjwvZGl2Pic7cmV0dXJufQog
+          Zm9yKGNvbnN0IHAgb2YgbGlzdCl7Y29uc3QgZD1kb2N1bWVudC5jcmVhdGVFbGVtZW50KCdkaXYnKSxhPWRvY3VtZW50LmNyZWF0
+          ZUVsZW1lbnQoJ3NwYW4nKSxiPWRvY3VtZW50LmNyZWF0ZUVsZW1lbnQoJ3NwYW4nKTthLnRleHRDb250ZW50PXAubisocC5tZT8n
+          IChkdSknOicnKTtiLnRleHRDb250ZW50PXAubWU/KHMubXV0ZWQ/J/CflIcnOifwn46Z77iPJyk6cC5zdD09PSdDT05ORUNURUQn
+          Pyfwn5SKIHZlcmJ1bmRlbic6J+KApiB2ZXJiaW5kZXQnO2lmKHAuc3Q9PT0nQ09OTkVDVEVEJyliLmNsYXNzTmFtZT0ndGFsayc7
+          ZC5hcHBlbmQoYSxiKTtib3guYXBwZW5kQ2hpbGQoZCl9fTsKJCgnY2FsbCcpLm9uY2xpY2s9KCk9PntpZighQSl7JCgnc3RhdHVz
+          JykudGV4dENvbnRlbnQ9J051ciBpbiBkZXIgQXBwJztyZXR1cm59aWYob24pe0EubGVhdmUoKTtyZXR1cm59Y29uc3Qgcj1yb29t
+          KCk7aWYoIXIpeyQoJ3N0YXR1cycpLnRleHRDb250ZW50PSdCaXR0ZSBlaW5lbiBSYXVtLUNvZGUgZWluZ2ViZW4nO3JldHVybn0K
+          IGNvbnN0IG49KCQoJ25pY2snKS52YWx1ZS50cmltKCl8fCdTcGllbGVyJykuc2xpY2UoMCwxNCk7dHJ5e2xvY2FsU3RvcmFnZS5z
+          ZXRJdGVtKCdzYV9uaWNrJyxuKTtsb2NhbFN0b3JhZ2Uuc2V0SXRlbSgnc2FfdmNvZGUnLCQoJ2NvZGUnKS52YWx1ZSl9Y2F0Y2go
+          ZSl7fSQoJ3N0YXR1cycpLnRleHRDb250ZW50PSdWZXJiaW5kZSDigKYnO0Euam9pbihyLG4pfTsKJCgnbXV0ZScpLm9uY2xpY2s9
+          KCk9PkEmJkEubXV0ZSgpOwokKCd2b2wnKS5vbmlucHV0PSgpPT57dHJ5e2xvY2FsU3RvcmFnZS5zZXRJdGVtKCdzYV92b2xDYWxs
+          JywkKCd2b2wnKS52YWx1ZSl9Y2F0Y2goZSl7fUEmJkEudm9sKCskKCd2b2wnKS52YWx1ZSl9OwokKCdyV29ybGQnKS5vbmNsaWNr
+          PSgpPT57aWYob24pcmV0dXJuO3Jvb21Nb2RlPSd3b3JsZCc7JCgncldvcmxkJykuY2xhc3NMaXN0LmFkZCgnc2VsJyk7JCgnckNv
+          ZGUnKS5jbGFzc0xpc3QucmVtb3ZlKCdzZWwnKTskKCdjb2RlQm94JykuaGlkZGVuPXRydWV9OwokKCdyQ29kZScpLm9uY2xpY2s9
+          KCk9PntpZihvbilyZXR1cm47cm9vbU1vZGU9J2NvZGUnOyQoJ3JDb2RlJykuY2xhc3NMaXN0LmFkZCgnc2VsJyk7JCgncldvcmxk
+          JykuY2xhc3NMaXN0LnJlbW92ZSgnc2VsJyk7JCgnY29kZUJveCcpLmhpZGRlbj1mYWxzZX07CmlmKEEpe0Eudm9sKCskKCd2b2wn
+          KS52YWx1ZSk7QS5yZWZyZXNoKCl9fSkoKTsKPC9zY3JpcHQ+PC9ib2R5PjwvaHRtbD4=
           EOF_X
           base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png <<'EOF_X'
           iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAAUe0lEQVR4Xu3dPZIbVReAYdvlIiD6AhckjonJWQQpy2E5pCyCxbAB
