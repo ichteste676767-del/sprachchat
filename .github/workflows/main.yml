@@ -17,7 +17,7 @@ jobs:
           gradle-version: '8.7'
       - name: Projekt erzeugen
         run: |
-          mkdir -p p/app/src/main/java/de/schrott/sprachchat p/app/src/main/assets p/app/src/main/res/mipmap-xxxhdpi
+          mkdir -p p/app/src/main/java/de/schrott/sprachchat/ p/app/src/main/assets p/app/src/main/res/mipmap-xxxhdpi
           cd p
           printf "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositories { google(); mavenCentral() } }\nrootProject.name='Sprachchat'\ninclude ':app'\n" > settings.gradle
           printf "plugins { id 'com.android.application' version '8.5.2' apply false }\n" > build.gradle
@@ -31,8 +31,8 @@ jobs:
               applicationId 'de.schrott.sprachchat'
               minSdk 26
               targetSdk 34
-              versionCode(100 + (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
-              versionName '2.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '1')
+              versionCode(300 + (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger())
+              versionName '3.' + (System.getenv('GITHUB_RUN_NUMBER') ?: '1')
             }
             signingConfigs {
               rel { storeFile file('key.jks'); storePassword 'schrott123'; keyAlias 'sprachchat'; keyPassword 'schrott123' }
@@ -51,25 +51,32 @@ jobs:
           cat > app/src/main/AndroidManifest.xml <<'EOF_X'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-feature android:name="android.hardware.camera" android:required="false"/>
             <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
             <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.CAMERA"/>
             <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
             <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
             <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
             <uses-permission android:name="android.permission.WAKE_LOCK"/>
+            <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
             <application android:label="Sprachchat" android:icon="@mipmap/ic_launcher"
                 android:theme="@android:style/Theme.Material.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask"
-                  android:configChanges="orientation|screenSize|keyboardHidden|keyboard">
+                  android:showWhenLocked="true" android:turnScreenOn="true"
+                  android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
-              <service android:name=".VoipService" android:exported="false" android:foregroundServiceType="microphone"/>
+              <service android:name=".VoipService" android:exported="false" android:foregroundServiceType="microphone|camera|mediaProjection"/>
             </application>
           </manifest>
 
@@ -81,114 +88,328 @@ jobs:
           import android.app.Activity;
           import android.content.Intent;
           import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.projection.MediaProjectionManager;
           import android.os.Build;
           import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
           import android.webkit.JavascriptInterface;
           import android.webkit.WebResourceRequest;
           import android.webkit.WebResourceResponse;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
-          import androidx.webkit.WebViewAssetLoader;
-          import org.json.JSONObject;
+          import android.widget.Button;
+          import android.widget.FrameLayout;
+          import android.widget.HorizontalScrollView;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
 
-          /* Nur die Oberfläche. Der Anruf selbst läuft in VoipService weiter, auch wenn die App zu ist. */
+          import androidx.webkit.WebViewAssetLoader;
+
+          import org.json.JSONObject;
+          import org.webrtc.RendererCommon;
+          import org.webrtc.SurfaceViewRenderer;
+          import org.webrtc.VideoTrack;
+
+          import java.util.ArrayList;
+          import java.util.List;
+
+          /* Oberfläche: Listen & Raum im WebView, Anruf-Bildschirm (Video) nativ darüber. */
           public class MainActivity extends Activity {
             WebView wv;
-            String pendRoom, pendNick;
+            FrameLayout callLayer;
+            SurfaceViewRenderer remoteView, localView;
+            TextView callTitle, callStatus;
+            LinearLayout activeBar, incomingBar;
+            Button bMic, bCam, bFlip, bScreen, bSpk;
+            VideoTrack shownRemote, shownLocal;
+            boolean renderersReady = false, visible = false;
+            String pendRoom, pendCall;
+            boolean pendVideo;
+            int pendAction = 0; // 1 = Raum, 2 = Anruf, 3 = Annehmen, 4 = Kamera
+            static final int REQ_PERM = 1, REQ_SCREEN = 7;
 
             public class Bridge {
               @JavascriptInterface public void join(final String room, final String nick) {
-                runOnUiThread(new Runnable() { public void run() { startJoin(room, nick); } });
+                runOnUiThread(new Runnable() { public void run() { setNameNow(nick); pendRoom = room; need(1, false); } });
               }
-              @JavascriptInterface public void leave() {
-                runOnUiThread(new Runnable() { public void run() {
-                  Intent i = new Intent(MainActivity.this, VoipService.class).setAction("leave");
-                  if (VoipService.inst != null) startService(i);
-                  else show("{\"on\":false,\"status\":\"Aufgelegt\",\"people\":[]}");
-                }});
-              }
-              @JavascriptInterface public void mute() {
-                VoipService s = VoipService.inst;
-                if (s != null) s.toggleMute();
-              }
-              @JavascriptInterface public void vol(double v) {
-                VoipService s = VoipService.inst;
-                if (s != null) s.setVol(v);
+              @JavascriptInterface public void leave() { svc("leave"); }
+              @JavascriptInterface public void mute() { VoipService s = VoipService.inst; if (s != null) s.toggleMute(); }
+              @JavascriptInterface public void vol(double v) { VoipService s = VoipService.inst; if (s != null) s.setVol(v); }
+              @JavascriptInterface public void setName(final String n) { runOnUiThread(new Runnable() { public void run() { setNameNow(n); } }); }
+              @JavascriptInterface public void call(final String id, final boolean video) {
+                runOnUiThread(new Runnable() { public void run() { pendCall = id; pendVideo = video; need(2, video); } });
               }
               @JavascriptInterface public void refresh() {
-                final String st = VoipService.inst != null ? VoipService.lastState : "{\"on\":false,\"status\":\"\",\"people\":[]}";
-                runOnUiThread(new Runnable() { public void run() { show(st); } });
+                runOnUiThread(new Runnable() { public void run() { show(VoipService.inst != null ? VoipService.lastState : "{}"); } });
               }
+            }
+
+            void setNameNow(String n) {
+              getSharedPreferences("sc", MODE_PRIVATE).edit().putString("nick", n == null ? "Spieler" : n).apply();
+              final VoipService s = VoipService.inst;
+              final String nn = n;
+              if (s != null) s.post(new Runnable() { public void run() { s.setName(nn); } });
+            }
+
+            void svc(String action) {
+              Intent i = new Intent(this, VoipService.class).setAction(action);
+              try { if (VoipService.inst != null) startService(i); } catch (Exception e) { }
+            }
+
+            int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+            Button btn(String t, int bg, View.OnClickListener l) {
+              Button b = new Button(this);
+              b.setText(t);
+              b.setAllCaps(false);
+              b.setTextColor(Color.WHITE);
+              b.setTextSize(15);
+              GradientDrawable g = new GradientDrawable();
+              g.setColor(bg);
+              g.setCornerRadius(dp(22));
+              b.setBackground(g);
+              b.setPadding(dp(14), dp(6), dp(14), dp(6));
+              b.setOnClickListener(l);
+              LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(52));
+              lp.setMargins(dp(4), 0, dp(4), 0);
+              b.setLayoutParams(lp);
+              return b;
             }
 
             @Override
             protected void onCreate(Bundle b) {
               super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON);
+              if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true); }
+              FrameLayout root = new FrameLayout(this);
               wv = new WebView(this);
-              setContentView(wv);
+              root.addView(wv, new FrameLayout.LayoutParams(-1, -1));
+              buildCallLayer(root);
+              setContentView(root);
+
               WebSettings s = wv.getSettings();
               s.setJavaScriptEnabled(true);
               s.setDomStorageEnabled(true);
               final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
                   .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
               wv.setWebViewClient(new WebViewClient() {
-                @Override
-                public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
                   return loader.shouldInterceptRequest(r.getUrl());
                 }
               });
               wv.addJavascriptInterface(new Bridge(), "Android");
               wv.loadUrl("https://appassets.androidplatform.net/assets/index.html");
               VoipService.ui = new VoipService.Listener() {
-                public void onUpdate(final String json) {
-                  runOnUiThread(new Runnable() { public void run() { show(json); } });
-                }
+                public void onUpdate(final String json) { runOnUiThread(new Runnable() { public void run() { show(json); } }); }
               };
+              need(0, false);
+            }
+
+            void buildCallLayer(FrameLayout root) {
+              callLayer = new FrameLayout(this);
+              callLayer.setBackgroundColor(Color.rgb(11, 16, 28));
+              callLayer.setVisibility(View.GONE);
+              callLayer.setClickable(true);
+              remoteView = new SurfaceViewRenderer(this);
+              callLayer.addView(remoteView, new FrameLayout.LayoutParams(-1, -1));
+              localView = new SurfaceViewRenderer(this);
+              localView.setZOrderMediaOverlay(true);
+              FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(112), dp(168), Gravity.TOP | Gravity.END);
+              lp.setMargins(0, dp(90), dp(12), 0);
+              callLayer.addView(localView, lp);
+
+              LinearLayout top = new LinearLayout(this);
+              top.setOrientation(LinearLayout.VERTICAL);
+              top.setPadding(dp(18), dp(36), dp(18), dp(12));
+              top.setBackgroundColor(Color.argb(110, 0, 0, 0));
+              callTitle = new TextView(this);
+              callTitle.setTextColor(Color.WHITE);
+              callTitle.setTextSize(24);
+              callStatus = new TextView(this);
+              callStatus.setTextColor(Color.rgb(200, 210, 230));
+              callStatus.setTextSize(15);
+              top.addView(callTitle);
+              top.addView(callStatus);
+              callLayer.addView(top, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+
+              LinearLayout bottom = new LinearLayout(this);
+              bottom.setOrientation(LinearLayout.VERTICAL);
+              bottom.setPadding(dp(8), dp(10), dp(8), dp(28));
+              bottom.setBackgroundColor(Color.argb(110, 0, 0, 0));
+
+              incomingBar = new LinearLayout(this);
+              incomingBar.setGravity(Gravity.CENTER);
+              incomingBar.addView(btn("✅ Annehmen", Color.rgb(22, 170, 100), new View.OnClickListener() { public void onClick(View v) { need(3, false); } }));
+              incomingBar.addView(btn("❌ Ablehnen", Color.rgb(215, 38, 30), new View.OnClickListener() { public void onClick(View v) { svc("rej"); } }));
+              bottom.addView(incomingBar);
+
+              HorizontalScrollView sc = new HorizontalScrollView(this);
+              activeBar = new LinearLayout(this);
+              activeBar.setGravity(Gravity.CENTER);
+              bMic = btn("🎙️", Color.rgb(42, 53, 80), new View.OnClickListener() { public void onClick(View v) { VoipService s = VoipService.inst; if (s != null) s.toggleMute(); } });
+              bCam = btn("📷 Kamera", Color.rgb(42, 53, 80), new View.OnClickListener() { public void onClick(View v) { toggleCam(); } });
+              bFlip = btn("🔄", Color.rgb(42, 53, 80), new View.OnClickListener() { public void onClick(View v) {
+                final VoipService s = VoipService.inst; if (s != null) s.post(new Runnable() { public void run() { s.switchCamera(); } }); } });
+              bScreen = btn("🖥️ Bildschirm", Color.rgb(42, 53, 80), new View.OnClickListener() { public void onClick(View v) { toggleScreen(); } });
+              bSpk = btn("🔊", Color.rgb(42, 53, 80), new View.OnClickListener() { public void onClick(View v) {
+                final VoipService s = VoipService.inst; if (s != null) s.post(new Runnable() { public void run() { s.speaker = !s.speaker; s.applySpeaker(); s.push(); } }); } });
+              Button bEnd = btn("📴 Auflegen", Color.rgb(215, 38, 30), new View.OnClickListener() { public void onClick(View v) { svc("hang"); } });
+              activeBar.addView(bMic); activeBar.addView(bCam); activeBar.addView(bFlip); activeBar.addView(bScreen); activeBar.addView(bSpk); activeBar.addView(bEnd);
+              sc.addView(activeBar);
+              bottom.addView(sc);
+              callLayer.addView(bottom, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+              root.addView(callLayer, new FrameLayout.LayoutParams(-1, -1));
+            }
+
+            void initRenderers() {
+              if (renderersReady) return;
+              try {
+                remoteView.init(VoipService.egl().getEglBaseContext(), null);
+                remoteView.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT);
+                remoteView.setEnableHardwareScaler(true);
+                localView.init(VoipService.egl().getEglBaseContext(), null);
+                localView.setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL);
+                localView.setMirror(true);
+                renderersReady = true;
+              } catch (Exception e) { }
+            }
+
+            void attachVideo() {
+              VoipService s = VoipService.inst;
+              VideoTrack r = s != null && visible ? s.remoteVideo : null;
+              VideoTrack l = s != null && visible ? s.localVideo : null;
+              if (r != shownRemote) {
+                try { if (shownRemote != null) shownRemote.removeSink(remoteView); } catch (Exception e) { }
+                shownRemote = r;
+                if (r != null) { initRenderers(); try { r.addSink(remoteView); } catch (Exception e) { shownRemote = null; } }
+                else if (renderersReady) remoteView.clearImage();
+              }
+              if (l != shownLocal) {
+                try { if (shownLocal != null) shownLocal.removeSink(localView); } catch (Exception e) { }
+                shownLocal = l;
+                if (l != null) { initRenderers(); try { l.addSink(localView); } catch (Exception e) { shownLocal = null; } }
+                else if (renderersReady) localView.clearImage();
+              }
+              localView.setVisibility(l != null ? View.VISIBLE : View.INVISIBLE);
+              if (s != null) localView.setMirror(s.camOn && s.frontCam);
             }
 
             void show(String json) {
-              if (wv == null) return;
-              wv.evaluateJavascript("window.vcUpdate&&window.vcUpdate(" + json + ")", null);
+              if (wv != null) wv.evaluateJavascript("window.vcUpdate&&window.vcUpdate(" + json + ")", null);
+              try {
+                JSONObject o = new JSONObject(json);
+                JSONObject c = o.optJSONObject("call");
+                String st = c != null ? c.optString("st", "") : "";
+                if (st.length() == 0) {
+                  callLayer.setVisibility(View.GONE);
+                  attachVideo();
+                  return;
+                }
+                callLayer.setVisibility(View.VISIBLE);
+                callTitle.setText(c.optString("n", ""));
+                String sub = "in".equals(st) ? (c.optBoolean("video") ? "📹 Video-Anruf …" : "📞 Ruft an …")
+                    : "out".equals(st) ? "Klingelt …" : o.optString("status", "");
+                callStatus.setText(sub);
+                incomingBar.setVisibility("in".equals(st) ? View.VISIBLE : View.GONE);
+                activeBar.setVisibility("in".equals(st) ? View.GONE : View.VISIBLE);
+                boolean cam = c.optBoolean("cam"), scr = c.optBoolean("scr");
+                bMic.setText(o.optBoolean("muted") ? "🔇" : "🎙️");
+                bCam.setText(cam ? "📷 Aus" : "📷 Kamera");
+                bScreen.setText(scr ? "🖥️ Stopp" : "🖥️ Bildschirm");
+                bSpk.setText(c.optBoolean("spk") ? "🔊" : "🔈");
+                bFlip.setVisibility(cam ? View.VISIBLE : View.GONE);
+                attachVideo();
+              } catch (Exception e) { }
             }
 
-            void startJoin(String room, String nick) {
-              pendRoom = room;
-              pendNick = nick;
-              boolean mic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
-              boolean note = Build.VERSION.SDK_INT < 33
-                  || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED;
-              if (!mic || !note) {
-                if (Build.VERSION.SDK_INT >= 33)
-                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}, 1);
-                else
-                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+            void toggleCam() {
+              final VoipService s = VoipService.inst;
+              if (s == null) return;
+              if (s.camOn) { s.post(new Runnable() { public void run() { s.stopVideo(); s.push(); } }); return; }
+              need(4, true);
+            }
+
+            void toggleScreen() {
+              final VoipService s = VoipService.inst;
+              if (s == null) return;
+              if (s.screenOn) { s.post(new Runnable() { public void run() { s.stopVideo(); s.push(); } }); return; }
+              MediaProjectionManager mpm = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+              startActivityForResult(mpm.createScreenCaptureIntent(), REQ_SCREEN);
+            }
+
+            @Override
+            protected void onActivityResult(int code, int res, final Intent data) {
+              super.onActivityResult(code, res, data);
+              if (code != REQ_SCREEN) return;
+              final VoipService s = VoipService.inst;
+              if (res != RESULT_OK || data == null || s == null) return;
+              s.post(new Runnable() { public void run() { s.startScreen(data); } });
+            }
+
+            /* Rechte holen, dann Aktion ausführen */
+            void need(int action, boolean camera) {
+              pendAction = action;
+              List<String> want = new ArrayList<>();
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) want.add(Manifest.permission.RECORD_AUDIO);
+              if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+                want.add(Manifest.permission.POST_NOTIFICATIONS);
+              if (camera && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) want.add(Manifest.permission.CAMERA);
+              if (!want.isEmpty()) { requestPermissions(want.toArray(new String[0]), REQ_PERM); return; }
+              doAction();
+            }
+
+            void doAction() {
+              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                show("{\"status\":\"Ohne Mikrofon-Erlaubnis geht nichts. Bitte in den Einstellungen erlauben.\"}");
                 return;
               }
-              reallyJoin();
-            }
-
-            void reallyJoin() {
-              Intent i = new Intent(this, VoipService.class).setAction("join")
-                  .putExtra("room", pendRoom).putExtra("nick", pendNick);
-              try {
-                startForegroundService(i);
-              } catch (Exception e) {
-                try {
-                  show(new JSONObject().put("on", false).put("status", "Konnte Anruf nicht starten: " + e.getMessage()).toString());
-                } catch (Exception x) { }
-              }
+              Intent on = new Intent(this, VoipService.class).setAction("online");
+              try { startForegroundService(on); } catch (Exception e) { }
+              final int a = pendAction;
+              pendAction = 0;
+              final boolean camOk = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+              final String room = pendRoom, callId = pendCall;
+              final boolean video = pendVideo && camOk;
+              wv.postDelayed(new Runnable() { public void run() {
+                final VoipService s = VoipService.inst;
+                if (s == null) { wv.postDelayed(this, 200); return; }
+                if (a == 1) {
+                  Intent i = new Intent(MainActivity.this, VoipService.class).setAction("join").putExtra("room", room);
+                  try { startService(i); } catch (Exception e) { }
+                } else if (a == 2) {
+                  s.post(new Runnable() { public void run() { s.callUser(callId, video); } });
+                } else if (a == 3) {
+                  s.post(new Runnable() { public void run() { s.acceptCall(); } });
+                } else if (a == 4 && camOk) {
+                  s.post(new Runnable() { public void run() { s.startCamera(); } });
+                }
+              }}, 150);
             }
 
             @Override
             public void onRequestPermissionsResult(int code, String[] p, int[] res) {
               super.onRequestPermissionsResult(code, p, res);
-              if (code != 1) return;
-              if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                reallyJoin();
-              } else {
-                show("{\"on\":false,\"status\":\"Ohne Mikrofon-Erlaubnis geht kein Anruf. Bitte in den Einstellungen erlauben.\",\"people\":[]}");
-              }
+              if (code == REQ_PERM) doAction();
+            }
+
+            @Override
+            protected void onStart() {
+              super.onStart();
+              visible = true;
+              if (VoipService.inst != null) show(VoipService.lastState);
+            }
+
+            @Override
+            protected void onStop() {
+              visible = false;
+              attachVideo();
+              super.onStop();
             }
 
             @Override
@@ -197,6 +418,9 @@ jobs:
             @Override
             protected void onDestroy() {
               VoipService.ui = null;
+              visible = false;
+              attachVideo();
+              try { if (renderersReady) { remoteView.release(); localView.release(); } } catch (Exception e) { }
               if (wv != null) wv.destroy();
               wv = null;
               super.onDestroy();
@@ -214,57 +438,88 @@ jobs:
           import android.app.Service;
           import android.content.Context;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.content.pm.ServiceInfo;
           import android.media.AudioManager;
+          import android.media.Ringtone;
+          import android.media.RingtoneManager;
+          import android.media.projection.MediaProjection;
+          import android.net.wifi.WifiManager;
           import android.os.Build;
           import android.os.Handler;
           import android.os.HandlerThread;
           import android.os.IBinder;
           import android.os.PowerManager;
-          import android.net.wifi.WifiManager;
+          import android.util.DisplayMetrics;
 
           import org.json.JSONArray;
           import org.json.JSONObject;
           import org.webrtc.AudioSource;
           import org.webrtc.AudioTrack;
+          import org.webrtc.Camera2Enumerator;
+          import org.webrtc.CameraVideoCapturer;
           import org.webrtc.DataChannel;
+          import org.webrtc.DefaultVideoDecoderFactory;
+          import org.webrtc.DefaultVideoEncoderFactory;
+          import org.webrtc.EglBase;
           import org.webrtc.IceCandidate;
           import org.webrtc.MediaConstraints;
           import org.webrtc.MediaStream;
           import org.webrtc.MediaStreamTrack;
           import org.webrtc.PeerConnection;
           import org.webrtc.PeerConnectionFactory;
+          import org.webrtc.RtpParameters;
           import org.webrtc.RtpReceiver;
+          import org.webrtc.RtpSender;
+          import org.webrtc.RtpTransceiver;
+          import org.webrtc.ScreenCapturerAndroid;
           import org.webrtc.SdpObserver;
           import org.webrtc.SessionDescription;
+          import org.webrtc.SurfaceTextureHelper;
+          import org.webrtc.VideoCapturer;
+          import org.webrtc.VideoSource;
+          import org.webrtc.VideoTrack;
           import org.webrtc.audio.JavaAudioDeviceModule;
 
           import java.util.ArrayList;
           import java.util.Collections;
           import java.util.HashMap;
-          import java.util.Iterator;
           import java.util.List;
           import java.util.Map;
           import java.util.Random;
-          import java.util.concurrent.TimeUnit;
 
-          import okhttp3.OkHttpClient;
-          import okhttp3.Request;
-          import okhttp3.Response;
-          import okhttp3.WebSocket;
-          import okhttp3.WebSocketListener;
-
-          /* Der eigentliche Anruf: läuft komplett nativ im Vordergrund-Dienst, wie bei WhatsApp.
-             Signalisierung über Supabase Realtime (gleiches Protokoll wie Spiel & Web-Sprachchat). */
+          /* Alles, was live läuft: Erreichbarkeit (Kontakte), Gruppen-Sprachraum und Einzel-Anrufe mit
+             Kamera und Bildschirmübertragung. Läuft als Vordergrund-Dienst weiter, wenn die App weg ist. */
           public class VoipService extends Service {
-            static final String SB_HOST = "iwhnstslxokflxwzheut.supabase.co";
-            static final String SB_KEY = "sb_publishable_lEymaVg-nG9gYdTPA3hcWQ_IR8TMY1W";
-
             interface Listener { void onUpdate(String json); }
             static volatile VoipService inst;
             static volatile Listener ui;
-            static volatile String lastState = "{\"on\":false,\"status\":\"\",\"people\":[]}";
+            static volatile String lastState = "{}";
+            static EglBase egl;
 
+            static synchronized EglBase egl() {
+              if (egl == null) egl = EglBase.create();
+              return egl;
+            }
+
+            static final String LOBBY = "schrott-phone";
+
+            HandlerThread ht;
+            Handler h;
+            Rt rt;
+            PeerConnectionFactory factory;
+            SharedPreferences prefs;
+            String pid, nick = "Spieler", status = "";
+            PowerManager.WakeLock wl;
+            WifiManager.WifiLock wifi;
+            double vol = 1;
+
+            /* Kontakte (alle mit der App, die gerade erreichbar sind) */
+            final Map<String, String> contacts = new HashMap<>();
+            final Map<String, Boolean> contactBusy = new HashMap<>();
+            boolean lobbyOn = false;
+
+            /* ---------- Gruppenraum ---------- */
             class Peer {
               PeerConnection pc;
               List<IceCandidate> q = new ArrayList<>();
@@ -272,134 +527,114 @@ jobs:
               String st = "NEW";
               List<AudioTrack> remote = new ArrayList<>();
             }
-
-            HandlerThread ht;
-            Handler h;
-            OkHttpClient http;
-            WebSocket ws;
-            PeerConnectionFactory factory;
-            AudioSource asrc;
-            AudioTrack local;
             final Map<String, Peer> peers = new HashMap<>();
-            final Map<String, String> names = new HashMap<>();
-            String myId, nick = "Spieler", room = "schrott-world", topic, joinRef = "1", status = "";
-            int ref = 1;
-            boolean on = false, online = false, muted = false;
-            double vol = 1;
-            PowerManager.WakeLock wl;
-            WifiManager.WifiLock wifi;
-            int wsGen = 0;
+            final Map<String, String> roomNames = new HashMap<>();
+            boolean roomOn = false, muted = false;
+            String room = "", roomId;
+            AudioSource asrc;
+            AudioTrack micTrack;
+
+            /* ---------- Einzel-Anruf ---------- */
+            static final int C_NONE = 0, C_OUT = 1, C_IN = 2, C_ACTIVE = 3;
+            int cState = C_NONE;
+            String cPeer, cName = "", cId;
+            boolean cWantVideo = false, cCaller = false, cRemoteSet = false;
+            PeerConnection cpc;
+            final List<IceCandidate> cq = new ArrayList<>();
+            RtpSender cVideoSender;
+            volatile VideoTrack remoteVideo, localVideo;
+            AudioTrack cRemoteAudio;
+            VideoCapturer capturer;
+            VideoSource vsrc;
+            SurfaceTextureHelper sth;
+            boolean camOn = false, screenOn = false, frontCam = true, speaker = true;
+            Ringtone ring;
+            Runnable ringTimeout;
 
             @Override
             public void onCreate() {
               super.onCreate();
               inst = this;
+              prefs = getSharedPreferences("sc", MODE_PRIVATE);
+              pid = prefs.getString("pid", null);
+              if (pid == null) { pid = randId(); prefs.edit().putString("pid", pid).apply(); }
+              nick = prefs.getString("nick", "Spieler");
               ht = new HandlerThread("voip");
               ht.start();
               h = new Handler(ht.getLooper());
-              http = new OkHttpClient.Builder().pingInterval(20, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).build();
+              rt = new Rt(h);
+              NotificationManager nm = getSystemService(NotificationManager.class);
+              nm.createNotificationChannel(new NotificationChannel("call", "Sprachchat", NotificationManager.IMPORTANCE_LOW));
+              NotificationChannel rc = new NotificationChannel("ring2", "Eingehende Anrufe", NotificationManager.IMPORTANCE_HIGH);
+              rc.setSound(null, null);
+              nm.createNotificationChannel(rc);
             }
 
             @Override
-            public int onStartCommand(Intent intent, int flags, int id) {
-              startFg();
-              String act = intent != null ? intent.getAction() : null;
-              if ("leave".equals(act)) {
-                h.post(new Runnable() { public void run() { stopCall(); } });
-              } else if ("join".equals(act)) {
-                final String r = intent.getStringExtra("room"), n = intent.getStringExtra("nick");
-                h.post(new Runnable() { public void run() { startCall(r, n); } });
-              }
+            public int onStartCommand(Intent intent, int flags, int sid) {
+              updateFg();
+              final String act = intent != null ? intent.getAction() : null;
+              final Intent in = intent;
+              h.post(new Runnable() { public void run() {
+                if ("online".equals(act)) goOnline();
+                else if ("join".equals(act)) startRoom(in.getStringExtra("room"));
+                else if ("leave".equals(act)) stopRoom();
+                else if ("acc".equals(act)) acceptCall();
+                else if ("rej".equals(act) || "hang".equals(act)) hangCall("Aufgelegt");
+                else if ("off".equals(act)) goOffline();
+              }});
               return START_NOT_STICKY;
             }
 
-            void startFg() {
-              NotificationManager nm = getSystemService(NotificationManager.class);
-              nm.createNotificationChannel(new NotificationChannel("call", "Sprachchat", NotificationManager.IMPORTANCE_LOW));
+            /* ---------- Vordergrund-Benachrichtigung ---------- */
+            void updateFg() {
               Intent open = new Intent(this, MainActivity.class);
               open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
               PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE);
-              Intent hang = new Intent(this, VoipService.class).setAction("leave");
-              PendingIntent ph = PendingIntent.getService(this, 1, hang, PendingIntent.FLAG_IMMUTABLE);
-              Notification n = new Notification.Builder(this, "call")
-                  .setContentTitle("Sprachchat läuft")
-                  .setContentText("Du bist im Anruf – tippen zum Öffnen")
-                  .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                  .setOngoing(true)
-                  .setContentIntent(pi)
-                  .addAction(new Notification.Action.Builder(null, "Auflegen", ph).build())
-                  .build();
-              if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
-              else startForeground(1, n);
-            }
-
-            /* ---------- Anruf starten / beenden ---------- */
-            void startCall(String r, String n) {
-              if (on) return;
-              on = true;
-              muted = false;
-              room = r != null && r.length() > 0 ? r : "schrott-world";
-              nick = n != null && n.length() > 0 ? n : "Spieler";
-              myId = randId();
-              names.clear();
-              PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-              wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sprachchat:call");
-              wl.acquire();
-              try {
-                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-                wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "sprachchat:wifi");
-                wifi.acquire();
-              } catch (Exception e) { wifi = null; }
-              AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
-              am.setMode(AudioManager.MODE_IN_COMMUNICATION);
-              am.setSpeakerphoneOn(!am.isWiredHeadsetOn() && !am.isBluetoothA2dpOn());
-              if (factory == null) {
-                PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(getApplicationContext()).createInitializationOptions());
-                JavaAudioDeviceModule adm = JavaAudioDeviceModule.builder(getApplicationContext())
-                    .setUseHardwareAcousticEchoCanceler(true)
-                    .setUseHardwareNoiseSuppressor(true)
-                    .createAudioDeviceModule();
-                factory = PeerConnectionFactory.builder().setAudioDeviceModule(adm).createPeerConnectionFactory();
-              }
-              MediaConstraints mc = new MediaConstraints();
-              mc.mandatory.add(new MediaConstraints.KeyValuePair("googEchoCancellation", "true"));
-              mc.mandatory.add(new MediaConstraints.KeyValuePair("googNoiseSuppression", "true"));
-              mc.mandatory.add(new MediaConstraints.KeyValuePair("googAutoGainControl", "true"));
-              mc.mandatory.add(new MediaConstraints.KeyValuePair("googHighpassFilter", "true"));
-              asrc = factory.createAudioSource(mc);
-              local = factory.createAudioTrack("mic" + myId, asrc);
-              local.setEnabled(true);
-              status = "Verbinde …";
-              push();
-              connectWs();
-            }
-
-            void stopCall() {
-              if (on) {
-                sendB("vleave", new JSONObject());
-                on = false;
-                online = false;
-                for (String id : new ArrayList<>(peers.keySet())) closePeer(id);
-                final WebSocket w = ws;
-                ws = null;
-                wsGen++;
-                if (w != null) {
-                  h.postDelayed(new Runnable() { public void run() { try { w.close(1000, "bye"); } catch (Exception e) { } } }, 300);
+              Notification.Builder b;
+              if (cState == C_IN) {
+                PendingIntent pa = PendingIntent.getService(this, 2, new Intent(this, VoipService.class).setAction("acc"), PendingIntent.FLAG_IMMUTABLE);
+                PendingIntent pr = PendingIntent.getService(this, 3, new Intent(this, VoipService.class).setAction("rej"), PendingIntent.FLAG_IMMUTABLE);
+                b = new Notification.Builder(this, "ring2")
+                    .setContentTitle("📞 " + cName + " ruft an" + (cWantVideo ? " (Video)" : ""))
+                    .setContentText("Tippen zum Öffnen")
+                    .setCategory(Notification.CATEGORY_CALL)
+                    .setFullScreenIntent(pi, true)
+                    .addAction(new Notification.Action.Builder(null, "✅ Annehmen", pa).build())
+                    .addAction(new Notification.Action.Builder(null, "❌ Ablehnen", pr).build());
+              } else {
+                String title, text;
+                PendingIntent hang = null;
+                if (cState == C_ACTIVE || cState == C_OUT) {
+                  title = (cState == C_OUT ? "Rufe " : "Im Anruf mit ") + cName;
+                  text = (camOn ? "📷 Kamera an · " : "") + (screenOn ? "🖥️ Bildschirm wird geteilt · " : "") + "Tippen zum Öffnen";
+                  hang = PendingIntent.getService(this, 1, new Intent(this, VoipService.class).setAction("hang"), PendingIntent.FLAG_IMMUTABLE);
+                } else if (roomOn) {
+                  title = "Sprachchat läuft";
+                  text = "Du bist im Raum – tippen zum Öffnen";
+                  hang = PendingIntent.getService(this, 1, new Intent(this, VoipService.class).setAction("leave"), PendingIntent.FLAG_IMMUTABLE);
+                } else {
+                  title = "Sprachchat – erreichbar";
+                  text = "Freunde können dich anrufen";
                 }
-                try { if (local != null) local.dispose(); } catch (Exception e) { }
-                try { if (asrc != null) asrc.dispose(); } catch (Exception e) { }
-                local = null;
-                asrc = null;
-                names.clear();
-                try { ((AudioManager) getSystemService(AUDIO_SERVICE)).setMode(AudioManager.MODE_NORMAL); } catch (Exception e) { }
-                if (wl != null && wl.isHeld()) wl.release();
-                if (wifi != null && wifi.isHeld()) wifi.release();
-                wl = null;
-                wifi = null;
+                b = new Notification.Builder(this, "call").setContentTitle(title).setContentText(text);
+                if (hang != null) b.addAction(new Notification.Action.Builder(null, "Auflegen", hang).build());
+                else b.addAction(new Notification.Action.Builder(null, "Offline gehen",
+                    PendingIntent.getService(this, 4, new Intent(this, VoipService.class).setAction("off"), PendingIntent.FLAG_IMMUTABLE)).build());
               }
-              status = "Aufgelegt";
-              push();
-              h.postDelayed(new Runnable() { public void run() { if (!on) { stopForeground(true); stopSelf(); } } }, 500);
+              b.setSmallIcon(android.R.drawable.ic_btn_speak_now).setOngoing(true).setContentIntent(pi);
+              Notification n = b.build();
+              int type = 0;
+              if (Build.VERSION.SDK_INT >= 29) {
+                type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+                if (camOn) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+                if (screenOn) type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+              }
+              try {
+                if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, type); else startForeground(1, n);
+              } catch (Exception e) {
+                try { if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE); } catch (Exception x) { }
+              }
             }
 
             static String randId() {
@@ -410,156 +645,92 @@ jobs:
               return b.toString();
             }
 
-            /* ---------- Supabase Realtime (Phoenix-Protokoll) ---------- */
-            void connectWs() {
-              if (!on) return;
-              final int gen = ++wsGen;
-              topic = "realtime:" + room;
-              Request req = new Request.Builder()
-                  .url("wss://" + SB_HOST + "/realtime/v1/websocket?apikey=" + SB_KEY + "&vsn=1.0.0")
-                  .build();
-              ws = http.newWebSocket(req, new WebSocketListener() {
-                @Override public void onOpen(WebSocket w, Response r) {
-                  h.post(new Runnable() { public void run() { if (gen == wsGen) joinChannel(); } });
-                }
-                @Override public void onMessage(WebSocket w, final String text) {
-                  h.post(new Runnable() { public void run() { if (gen == wsGen) handle(text); } });
-                }
-                @Override public void onClosed(WebSocket w, int c, String why) {
-                  h.post(new Runnable() { public void run() { if (gen == wsGen) lost(); } });
-                }
-                @Override public void onFailure(WebSocket w, Throwable t, Response r) {
-                  h.post(new Runnable() { public void run() { if (gen == wsGen) lost(); } });
-                }
-              });
-              h.postDelayed(new Runnable() {
-                public void run() {
-                  if (gen != wsGen || !on) return;
-                  send("phoenix", "heartbeat", new JSONObject(), false);
-                  h.postDelayed(this, 25000);
-                }
-              }, 25000);
+            void ensureFactory() {
+              if (factory != null) return;
+              PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(getApplicationContext()).createInitializationOptions());
+              JavaAudioDeviceModule adm = JavaAudioDeviceModule.builder(getApplicationContext())
+                  .setUseHardwareAcousticEchoCanceler(true)
+                  .setUseHardwareNoiseSuppressor(true)
+                  .setSampleRate(48000)
+                  .setUseStereoInput(false)
+                  .setUseStereoOutput(false)
+                  .createAudioDeviceModule();
+              EglBase.Context ec = egl().getEglBaseContext();
+              factory = PeerConnectionFactory.builder()
+                  .setAudioDeviceModule(adm)
+                  .setVideoEncoderFactory(new DefaultVideoEncoderFactory(ec, true, true))
+                  .setVideoDecoderFactory(new DefaultVideoDecoderFactory(ec))
+                  .createPeerConnectionFactory();
             }
 
-            void lost() {
-              online = false;
-              if (!on) return;
-              status = "Verbindung weg – verbinde neu …";
-              push();
-              wsGen++;
-              h.postDelayed(new Runnable() { public void run() { if (on) connectWs(); } }, 3000);
-            }
-
-            void send(String t, String event, JSONObject payload, boolean withJoin) {
-              try {
-                JSONObject m = new JSONObject();
-                m.put("topic", t);
-                m.put("event", event);
-                m.put("payload", payload);
-                m.put("ref", String.valueOf(++ref));
-                if (withJoin) m.put("join_ref", joinRef);
-                if (ws != null) ws.send(m.toString());
-              } catch (Exception e) { }
-            }
-
-            void joinChannel() {
-              try {
-                joinRef = String.valueOf(++ref);
-                JSONObject bc = new JSONObject().put("self", false).put("ack", false);
-                JSONObject pr = new JSONObject().put("key", myId);
-                JSONObject cfg = new JSONObject().put("broadcast", bc).put("presence", pr)
-                    .put("postgres_changes", new JSONArray()).put("private", false);
-                JSONObject m = new JSONObject();
-                m.put("topic", topic);
-                m.put("event", "phx_join");
-                m.put("payload", new JSONObject().put("config", cfg));
-                m.put("ref", joinRef);
-                m.put("join_ref", joinRef);
-                if (ws != null) ws.send(m.toString());
-              } catch (Exception e) { }
-            }
-
-            void sendB(String event, JSONObject p) {
-              if (!online) return;
-              try {
-                p.put("id", myId);
-                JSONObject pl = new JSONObject().put("type", "broadcast").put("event", event).put("payload", p);
-                send(topic, "broadcast", pl, true);
-              } catch (Exception e) { }
-            }
-
-            void handle(String text) {
-              try {
-                JSONObject m = new JSONObject(text);
-                String ev = m.optString("event");
-                if (!topic.equals(m.optString("topic"))) return;
-                JSONObject p = m.optJSONObject("payload");
-                if (p == null) p = new JSONObject();
-                if ("phx_reply".equals(ev)) {
-                  if (joinRef.equals(m.optString("ref")) && "ok".equals(p.optString("status"))) {
-                    online = true;
-                    JSONObject tr = new JSONObject().put("type", "presence").put("event", "track")
-                        .put("payload", new JSONObject().put("n", nick).put("app", 1));
-                    send(topic, "presence", tr, true);
-                    names.put(myId, nick);
-                    sendB("vjoin", new JSONObject());
-                    status = "Verbunden · läuft auch im Hintergrund";
-                    push();
-                  } else if (joinRef.equals(m.optString("ref"))) {
-                    status = "Server lehnt ab: " + p.toString();
-                    push();
-                  }
-                } else if ("broadcast".equals(ev)) {
-                  JSONObject d = p.optJSONObject("payload");
-                  if (d != null) onBroadcast(p.optString("event"), d);
-                } else if ("presence_state".equals(ev)) {
-                  names.clear();
-                  names.put(myId, nick);
-                  addPresence(p);
-                  push();
-                } else if ("presence_diff".equals(ev)) {
-                  JSONObject j = p.optJSONObject("joins"), l = p.optJSONObject("leaves");
-                  if (l != null) { Iterator<String> it = l.keys(); while (it.hasNext()) { String k = it.next(); if (!k.equals(myId)) names.remove(k); } }
-                  if (j != null) addPresence(j);
-                  push();
-                } else if ("phx_error".equals(ev) || "phx_close".equals(ev)) {
-                  lost();
-                }
-              } catch (Exception e) { }
-            }
-
-            void addPresence(JSONObject o) {
-              Iterator<String> it = o.keys();
-              while (it.hasNext()) {
-                String k = it.next();
-                JSONObject v = o.optJSONObject(k);
-                String n = "Spieler";
-                if (v != null) {
-                  JSONArray metas = v.optJSONArray("metas");
-                  if (metas != null && metas.length() > 0) n = metas.optJSONObject(0).optString("n", "Spieler");
-                }
-                if (n.length() > 14) n = n.substring(0, 14);
-                names.put(k, n);
+            AudioTrack mic() {
+              ensureFactory();
+              if (micTrack == null) {
+                MediaConstraints mc = new MediaConstraints();
+                mc.mandatory.add(new MediaConstraints.KeyValuePair("googEchoCancellation", "true"));
+                mc.mandatory.add(new MediaConstraints.KeyValuePair("googNoiseSuppression", "true"));
+                mc.mandatory.add(new MediaConstraints.KeyValuePair("googAutoGainControl", "true"));
+                mc.mandatory.add(new MediaConstraints.KeyValuePair("googHighpassFilter", "true"));
+                asrc = factory.createAudioSource(mc);
+                micTrack = factory.createAudioTrack("mic" + pid, asrc);
               }
+              micTrack.setEnabled(!muted);
+              return micTrack;
             }
 
-            void onBroadcast(String ev, JSONObject d) {
-              String id = d.optString("id", "");
-              if (id.length() == 0 || id.equals(myId) || !on) return;
-              String to = d.optString("to", "");
-              if ("vjoin".equals(ev)) {
-                try { sendB("vhere", new JSONObject().put("to", id)); } catch (Exception e) { }
-                connect(id);
-              } else if ("vhere".equals(ev)) {
-                if (to.equals(myId)) connect(id);
-              } else if ("vleave".equals(ev)) {
-                closePeer(id);
-              } else if ("vsig".equals(ev)) {
-                if (to.equals(myId)) onSig(id, d);
+            void releaseMic() {
+              try { if (micTrack != null) micTrack.dispose(); } catch (Exception e) { }
+              try { if (asrc != null) asrc.dispose(); } catch (Exception e) { }
+              micTrack = null;
+              asrc = null;
+            }
+
+            void audioOn() {
+              if (wl == null) {
+                wl = ((PowerManager) getSystemService(POWER_SERVICE)).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "sprachchat:call");
+                wl.acquire();
               }
+              try {
+                if (wifi == null) {
+                  WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                  wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "sprachchat:wifi");
+                  wifi.acquire();
+                }
+              } catch (Exception e) { wifi = null; }
+              AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+              am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+              applySpeaker();
             }
 
-            /* ---------- WebRTC ---------- */
+            void applySpeaker() {
+              AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+              boolean head = am.isWiredHeadsetOn() || am.isBluetoothA2dpOn() || am.isBluetoothScoOn();
+              am.setSpeakerphoneOn(speaker && !head);
+            }
+
+            void audioOff() {
+              if (roomOn || cState != C_NONE) return;
+              try { ((AudioManager) getSystemService(AUDIO_SERVICE)).setMode(AudioManager.MODE_NORMAL); } catch (Exception e) { }
+              if (wl != null && wl.isHeld()) wl.release();
+              if (wifi != null && wifi.isHeld()) wifi.release();
+              wl = null;
+              wifi = null;
+              releaseMic();
+            }
+
+            /* ---------- Opus in bester Qualität ---------- */
+            static SessionDescription hq(SessionDescription in) {
+              String s = in.description;
+              java.util.regex.Matcher m = java.util.regex.Pattern.compile("a=rtpmap:(\\d+) opus/48000[^\\r\\n]*", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(s);
+              if (!m.find()) return in;
+              String pt = m.group(1);
+              String par = "minptime=10;useinbandfec=1;usedtx=0;stereo=0;sprop-stereo=0;maxplaybackrate=48000;sprop-maxcapturerate=48000;maxaveragebitrate=64000";
+              java.util.regex.Pattern f = java.util.regex.Pattern.compile("a=fmtp:" + pt + " [^\\r\\n]*");
+              if (f.matcher(s).find()) s = f.matcher(s).replaceFirst(java.util.regex.Matcher.quoteReplacement("a=fmtp:" + pt + " " + par));
+              else s = s.replace(m.group(0), m.group(0) + "\r\na=fmtp:" + pt + " " + par);
+              return new SessionDescription(in.type, s);
+            }
+
             abstract static class Sdp implements SdpObserver {
               public void onCreateSuccess(SessionDescription s) { }
               public void onSetSuccess() { }
@@ -567,17 +738,489 @@ jobs:
               public void onSetFailure(String e) { }
             }
 
-            Peer connect(final String id) {
-              Peer ex = peers.get(id);
-              if (ex != null || !on || local == null) return ex;
-              final Peer peer = new Peer();
+            PeerConnection.RTCConfiguration rtcCfg() {
               List<PeerConnection.IceServer> ice = new ArrayList<>();
               ice.add(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer());
               ice.add(PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer());
               PeerConnection.RTCConfiguration cfg = new PeerConnection.RTCConfiguration(ice);
               cfg.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN;
               cfg.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY;
-              PeerConnection pc = factory.createPeerConnection(cfg, new PeerConnection.Observer() {
+              return cfg;
+            }
+
+            static void limitAudio(RtpSender snd) {
+              try {
+                RtpParameters rp = snd.getParameters();
+                for (RtpParameters.Encoding e : rp.encodings) e.maxBitrateBps = 64000;
+                snd.setParameters(rp);
+              } catch (Exception e) { }
+            }
+
+            /* ================= Erreichbarkeit / Kontakte ================= */
+            JSONObject myTrack() {
+              try { return new JSONObject().put("n", nick).put("app", 2).put("busy", cState != C_NONE || roomOn); }
+              catch (Exception e) { return new JSONObject(); }
+            }
+
+            void goOnline() {
+              if (lobbyOn) { push(); return; }
+              lobbyOn = true;
+              status = "Erreichbar – verbinde …";
+              rt.join(LOBBY, pid, myTrack(), new Rt.Cb() {
+                public void onJoined() { status = "Erreichbar"; push(); }
+                public void onLost() { status = "Verbindung weg – verbinde neu …"; push(); }
+                public void onBroadcast(String ev, JSONObject d) { onLobby(ev, d); }
+                public void onPresence(String ev, JSONObject p) {
+                  if ("presence_state".equals(ev)) { contacts.clear(); contactBusy.clear(); Rt.addPresence(p, contacts, contactBusy); }
+                  else { Rt.removePresence(p.optJSONObject("leaves"), contacts, contactBusy, ""); Rt.addPresence(p.optJSONObject("joins"), contacts, contactBusy); }
+                  contacts.remove(pid);
+                  if (cState != C_NONE && cPeer != null && !contacts.containsKey(cPeer) && cState != C_ACTIVE) hangCall(cName + " ist offline");
+                  push();
+                }
+              });
+              push();
+            }
+
+            void goOffline() {
+              hangCall("Aufgelegt");
+              stopRoom();
+              rt.leave(LOBBY);
+              lobbyOn = false;
+              contacts.clear();
+              push();
+              stopForeground(true);
+              stopSelf();
+            }
+
+            void setName(String n) {
+              if (n == null) return;
+              n = n.trim();
+              if (n.length() == 0) n = "Spieler";
+              if (n.length() > 14) n = n.substring(0, 14);
+              nick = n;
+              prefs.edit().putString("nick", nick).apply();
+              rt.track(LOBBY, myTrack());
+              push();
+            }
+
+            void sendTo(String event, JSONObject p) {
+              try { p.put("id", pid); } catch (Exception e) { }
+              rt.broadcast(LOBBY, event, p);
+            }
+
+            void onLobby(String ev, JSONObject d) {
+              String from = d.optString("id", ""), to = d.optString("to", ""), cid = d.optString("cid", "");
+              if (!to.equals(pid) || from.length() == 0) return;
+              try {
+                if ("ring".equals(ev)) {
+                  if (cState != C_NONE || roomOn) { sendTo("busy", new JSONObject().put("to", from).put("cid", cid)); return; }
+                  cState = C_IN;
+                  cPeer = from;
+                  cId = cid;
+                  cName = d.optString("n", "Jemand");
+                  cWantVideo = d.optBoolean("video", false);
+                  cCaller = false;
+                  status = cName + " ruft an";
+                  rt.track(LOBBY, myTrack());
+                  startRinging();
+                  updateFg();
+                  push();
+                } else if (!cid.equals(cId) || !from.equals(cPeer)) {
+                  return;
+                } else if ("acc".equals(ev) && cState == C_OUT) {
+                  cancelTimeout();
+                  cState = C_ACTIVE;
+                  status = "Verbunden mit " + cName;
+                  buildCallPc();
+                  cpc.createOffer(new Sdp() {
+                    @Override public void onCreateSuccess(final SessionDescription sd) {
+                      h.post(new Runnable() { public void run() { setLocalCall(sd); } });
+                    }
+                  }, new MediaConstraints());
+                  updateFg();
+                  push();
+                } else if ("rej".equals(ev)) {
+                  endCall(cName + " hat abgelehnt");
+                } else if ("busy".equals(ev)) {
+                  endCall(cName + " ist gerade beschäftigt");
+                } else if ("bye".equals(ev)) {
+                  endCall(cName + " hat aufgelegt");
+                } else if ("sig".equals(ev)) {
+                  onCallSig(d);
+                }
+              } catch (Exception e) { }
+            }
+
+            /* ================= Einzel-Anruf ================= */
+            void callUser(String id, boolean video) {
+              if (cState != C_NONE) return;
+              if (roomOn) stopRoom();
+              String n = contacts.get(id);
+              if (n == null) { status = "Nicht mehr erreichbar"; push(); return; }
+              cState = C_OUT;
+              cPeer = id;
+              cName = n;
+              cId = randId();
+              cWantVideo = video;
+              cCaller = true;
+              status = "Rufe " + n + " an …";
+              audioOn();
+              rt.track(LOBBY, myTrack());
+              try { sendTo("ring", new JSONObject().put("to", id).put("cid", cId).put("n", nick).put("video", video)); } catch (Exception e) { }
+              ringTimeout = new Runnable() { public void run() {
+                if (cState == C_OUT) {
+                  try { sendTo("bye", new JSONObject().put("to", cPeer).put("cid", cId)); } catch (Exception e) { }
+                  endCall(cName + " geht nicht ran");
+                }
+              }};
+              h.postDelayed(ringTimeout, 45000);
+              updateFg();
+              push();
+            }
+
+            void cancelTimeout() {
+              if (ringTimeout != null) h.removeCallbacks(ringTimeout);
+              ringTimeout = null;
+            }
+
+            void startRinging() {
+              try {
+                if (ring == null) ring = RingtoneManager.getRingtone(this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE));
+                if (ring != null) {
+                  if (Build.VERSION.SDK_INT >= 28) ring.setLooping(true);
+                  ring.play();
+                }
+              } catch (Exception e) { }
+              ringTimeout = new Runnable() { public void run() { if (cState == C_IN) endCall("Verpasster Anruf von " + cName); } };
+              h.postDelayed(ringTimeout, 45000);
+            }
+
+            void stopRinging() {
+              try { if (ring != null) ring.stop(); } catch (Exception e) { }
+            }
+
+            void acceptCall() {
+              if (cState != C_IN) return;
+              stopRinging();
+              cancelTimeout();
+              cState = C_ACTIVE;
+              status = "Verbunden mit " + cName;
+              audioOn();
+              buildCallPc();
+              try { sendTo("acc", new JSONObject().put("to", cPeer).put("cid", cId)); } catch (Exception e) { }
+              updateFg();
+              push();
+            }
+
+            void hangCall(String why) {
+              if (cState == C_NONE) return;
+              try { sendTo(cState == C_IN ? "rej" : "bye", new JSONObject().put("to", cPeer).put("cid", cId)); } catch (Exception e) { }
+              endCall(why);
+            }
+
+            void endCall(String why) {
+              if (cState == C_NONE) return;
+              stopRinging();
+              cancelTimeout();
+              stopVideo();
+              if (cpc != null) { try { cpc.close(); cpc.dispose(); } catch (Exception e) { } }
+              cpc = null;
+              cVideoSender = null;
+              remoteVideo = null;
+              cRemoteAudio = null;
+              cq.clear();
+              cRemoteSet = false;
+              cState = C_NONE;
+              cPeer = null;
+              cId = null;
+              status = why;
+              rt.track(LOBBY, myTrack());
+              audioOff();
+              updateFg();
+              push();
+            }
+
+            void buildCallPc() {
+              ensureFactory();
+              cq.clear();
+              cRemoteSet = false;
+              final String peer = cPeer, id = cId;
+              cpc = factory.createPeerConnection(rtcCfg(), new PeerConnection.Observer() {
+                public void onSignalingChange(PeerConnection.SignalingState s) { }
+                public void onIceConnectionChange(PeerConnection.IceConnectionState s) { }
+                public void onIceConnectionReceivingChange(boolean b) { }
+                public void onIceGatheringChange(PeerConnection.IceGatheringState s) { }
+                public void onIceCandidate(final IceCandidate c) {
+                  h.post(new Runnable() { public void run() {
+                    if (!id.equals(cId) || c.sdp == null || c.sdp.length() == 0) return;
+                    try {
+                      JSONObject j = new JSONObject().put("candidate", c.sdp).put("sdpMid", c.sdpMid).put("sdpMLineIndex", c.sdpMLineIndex);
+                      sendTo("sig", new JSONObject().put("to", peer).put("cid", id).put("ice", j));
+                    } catch (Exception e) { }
+                  }});
+                }
+                public void onIceCandidatesRemoved(IceCandidate[] c) { }
+                public void onAddStream(MediaStream s) { }
+                public void onRemoveStream(MediaStream s) { }
+                public void onDataChannel(DataChannel d) { }
+                public void onRenegotiationNeeded() { }
+                @Override public void onConnectionChange(final PeerConnection.PeerConnectionState s) {
+                  h.post(new Runnable() { public void run() {
+                    if (!id.equals(cId)) return;
+                    if (s == PeerConnection.PeerConnectionState.CONNECTED) status = "Verbunden mit " + cName;
+                    else if (s == PeerConnection.PeerConnectionState.DISCONNECTED) status = "Verbindung wackelt …";
+                    else if (s == PeerConnection.PeerConnectionState.FAILED) { hangCall("Verbindung verloren"); return; }
+                    push();
+                  }});
+                }
+                @Override public void onAddTrack(final RtpReceiver r, MediaStream[] ms) {
+                  h.post(new Runnable() { public void run() {
+                    if (!id.equals(cId)) return;
+                    MediaStreamTrack t = r.track();
+                    if (t instanceof VideoTrack) remoteVideo = (VideoTrack) t;
+                    else if (t instanceof AudioTrack) { cRemoteAudio = (AudioTrack) t; cRemoteAudio.setVolume(vol * 3); }
+                    push();
+                  }});
+                }
+              });
+              if (cCaller) {
+                RtpTransceiver at = cpc.addTransceiver(mic(), new RtpTransceiver.RtpTransceiverInit(
+                    RtpTransceiver.RtpTransceiverDirection.SEND_RECV, Collections.singletonList("s" + pid)));
+                limitAudio(at.getSender());
+                RtpTransceiver vt = cpc.addTransceiver(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO, new RtpTransceiver.RtpTransceiverInit(
+                    RtpTransceiver.RtpTransceiverDirection.SEND_RECV, Collections.singletonList("s" + pid)));
+                cVideoSender = vt.getSender();
+                if (cWantVideo) startCamera();
+              }
+            }
+
+            /* Angerufener: nach dem Angebot die vorhandenen Spuren belegen */
+            void bindAnswerTracks() {
+              for (RtpTransceiver t : cpc.getTransceivers()) {
+                if (t.getMediaType() == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO) {
+                  t.getSender().setTrack(mic(), false);
+                  t.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_RECV);
+                  limitAudio(t.getSender());
+                } else if (t.getMediaType() == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO && cVideoSender == null) {
+                  t.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_RECV);
+                  cVideoSender = t.getSender();
+                }
+              }
+            }
+
+            void setLocalCall(final SessionDescription raw) {
+              if (cpc == null) return;
+              final SessionDescription sd = hq(raw);
+              final String id = cId, peer = cPeer;
+              cpc.setLocalDescription(new Sdp() {
+                @Override public void onSetSuccess() {
+                  h.post(new Runnable() { public void run() {
+                    if (!id.equals(cId)) return;
+                    try {
+                      JSONObject j = new JSONObject().put("type", sd.type.canonicalForm()).put("sdp", sd.description);
+                      sendTo("sig", new JSONObject().put("to", peer).put("cid", id).put("sdp", j));
+                    } catch (Exception e) { }
+                  }});
+                }
+              }, sd);
+            }
+
+            void onCallSig(JSONObject d) {
+              if (cpc == null || cState != C_ACTIVE) return;
+              try {
+                JSONObject s = d.optJSONObject("sdp"), ic = d.optJSONObject("ice");
+                if (s != null) {
+                  final SessionDescription sd = new SessionDescription(SessionDescription.Type.fromCanonicalForm(s.getString("type")), s.getString("sdp"));
+                  final String id = cId;
+                  cpc.setRemoteDescription(new Sdp() {
+                    @Override public void onSetSuccess() {
+                      h.post(new Runnable() { public void run() {
+                        if (!id.equals(cId) || cpc == null) return;
+                        cRemoteSet = true;
+                        for (IceCandidate c : cq) cpc.addIceCandidate(c);
+                        cq.clear();
+                        if (sd.type == SessionDescription.Type.OFFER) {
+                          bindAnswerTracks();
+                          if (cWantVideo && !camOn) startCamera();
+                          cpc.createAnswer(new Sdp() {
+                            @Override public void onCreateSuccess(final SessionDescription a) {
+                              h.post(new Runnable() { public void run() { setLocalCall(a); } });
+                            }
+                          }, new MediaConstraints());
+                        }
+                      }});
+                    }
+                  }, sd);
+                } else if (ic != null) {
+                  IceCandidate c = new IceCandidate(ic.optString("sdpMid", "0"), ic.optInt("sdpMLineIndex", 0), ic.getString("candidate"));
+                  if (cRemoteSet) cpc.addIceCandidate(c); else cq.add(c);
+                }
+              } catch (Exception e) { }
+            }
+
+            /* ---------- Kamera & Bildschirm ---------- */
+            void startCamera() {
+              if (cpc == null || cVideoSender == null) return;
+              stopVideo();
+              try {
+                Camera2Enumerator en = new Camera2Enumerator(this);
+                String dev = null;
+                for (String n : en.getDeviceNames()) if (en.isFrontFacing(n) == frontCam) { dev = n; break; }
+                if (dev == null && en.getDeviceNames().length > 0) dev = en.getDeviceNames()[0];
+                if (dev == null) { status = "Keine Kamera gefunden"; push(); return; }
+                camOn = true;
+                updateFg();
+                capturer = en.createCapturer(dev, null);
+                sth = SurfaceTextureHelper.create("cam", egl().getEglBaseContext());
+                vsrc = factory.createVideoSource(false);
+                capturer.initialize(sth, getApplicationContext(), vsrc.getCapturerObserver());
+                capturer.startCapture(1280, 720, 30);
+                localVideo = factory.createVideoTrack("cam" + pid, vsrc);
+                cVideoSender.setTrack(localVideo, false);
+                limitVideo(1_500_000);
+              } catch (Exception e) {
+                camOn = false;
+                status = "Kamera geht nicht: " + e.getMessage();
+                updateFg();
+              }
+              push();
+            }
+
+            void startScreen(Intent data) {
+              if (cpc == null || cVideoSender == null || data == null) return;
+              stopVideo();
+              screenOn = true;
+              updateFg();
+              try {
+                capturer = new ScreenCapturerAndroid(data, new MediaProjection.Callback() {
+                  @Override public void onStop() { h.post(new Runnable() { public void run() { if (screenOn) { stopVideo(); updateFg(); push(); } } }); }
+                });
+                sth = SurfaceTextureHelper.create("screen", egl().getEglBaseContext());
+                vsrc = factory.createVideoSource(true);
+                capturer.initialize(sth, getApplicationContext(), vsrc.getCapturerObserver());
+                DisplayMetrics dm = getResources().getDisplayMetrics();
+                int w = dm.widthPixels, hh = dm.heightPixels;
+                float sc = Math.min(1f, 1280f / Math.max(w, hh));
+                capturer.startCapture(Math.round(w * sc) & ~1, Math.round(hh * sc) & ~1, 20);
+                localVideo = factory.createVideoTrack("scr" + pid, vsrc);
+                cVideoSender.setTrack(localVideo, false);
+                limitVideo(2_500_000);
+              } catch (Exception e) {
+                screenOn = false;
+                status = "Bildschirm teilen geht nicht: " + e.getMessage();
+                updateFg();
+              }
+              push();
+            }
+
+            void limitVideo(int bps) {
+              try {
+                RtpParameters rp = cVideoSender.getParameters();
+                for (RtpParameters.Encoding e : rp.encodings) e.maxBitrateBps = bps;
+                cVideoSender.setParameters(rp);
+              } catch (Exception e) { }
+            }
+
+            void stopVideo() {
+              if (cVideoSender != null) { try { cVideoSender.setTrack(null, false); } catch (Exception e) { } }
+              try { if (capturer != null) capturer.stopCapture(); } catch (Exception e) { }
+              try { if (capturer != null) capturer.dispose(); } catch (Exception e) { }
+              try { if (localVideo != null) localVideo.dispose(); } catch (Exception e) { }
+              try { if (vsrc != null) vsrc.dispose(); } catch (Exception e) { }
+              try { if (sth != null) sth.dispose(); } catch (Exception e) { }
+              capturer = null;
+              localVideo = null;
+              vsrc = null;
+              sth = null;
+              boolean was = camOn || screenOn;
+              camOn = false;
+              screenOn = false;
+              if (was) updateFg();
+            }
+
+            void switchCamera() {
+              if (camOn && capturer instanceof CameraVideoCapturer) {
+                frontCam = !frontCam;
+                ((CameraVideoCapturer) capturer).switchCamera(null);
+                push();
+              }
+            }
+
+            /* ================= Gruppenraum (wie Spiel & Web-Sprachchat) ================= */
+            void startRoom(String r) {
+              if (roomOn) return;
+              if (cState != C_NONE) hangCall("Aufgelegt");
+              room = r != null && r.length() > 0 ? r : "schrott-world";
+              roomId = randId();
+              roomOn = true;
+              muted = false;
+              roomNames.clear();
+              audioOn();
+              mic();
+              status = "Verbinde mit Raum …";
+              rt.track(LOBBY, myTrack());
+              JSONObject t;
+              try { t = new JSONObject().put("n", nick).put("app", 1); } catch (Exception e) { t = new JSONObject(); }
+              rt.join(room, roomId, t, new Rt.Cb() {
+                public void onJoined() {
+                  roomNames.put(roomId, nick);
+                  roomSend("vjoin", new JSONObject());
+                  status = "Im Raum · läuft auch im Hintergrund";
+                  push();
+                }
+                public void onLost() { status = "Raum: Verbindung weg – verbinde neu …"; push(); }
+                public void onBroadcast(String ev, JSONObject d) { onRoom(ev, d); }
+                public void onPresence(String ev, JSONObject p) {
+                  if ("presence_state".equals(ev)) { roomNames.clear(); roomNames.put(roomId, nick); Rt.addPresence(p, roomNames, null); }
+                  else { Rt.removePresence(p.optJSONObject("leaves"), roomNames, null, roomId); Rt.addPresence(p.optJSONObject("joins"), roomNames, null); }
+                  push();
+                }
+              });
+              updateFg();
+              push();
+            }
+
+            void stopRoom() {
+              if (!roomOn) return;
+              roomSend("vleave", new JSONObject());
+              roomOn = false;
+              for (String id : new ArrayList<>(peers.keySet())) closePeer(id);
+              rt.leave(room);
+              roomNames.clear();
+              status = "Raum verlassen";
+              rt.track(LOBBY, myTrack());
+              audioOff();
+              updateFg();
+              push();
+            }
+
+            void roomSend(String event, JSONObject p) {
+              try { p.put("id", roomId); } catch (Exception e) { }
+              rt.broadcast(room, event, p);
+            }
+
+            void onRoom(String ev, JSONObject d) {
+              String id = d.optString("id", "");
+              if (id.length() == 0 || id.equals(roomId) || !roomOn) return;
+              String to = d.optString("to", "");
+              if ("vjoin".equals(ev)) {
+                try { roomSend("vhere", new JSONObject().put("to", id)); } catch (Exception e) { }
+                connect(id);
+              } else if ("vhere".equals(ev)) {
+                if (to.equals(roomId)) connect(id);
+              } else if ("vleave".equals(ev)) {
+                closePeer(id);
+              } else if ("vsig".equals(ev)) {
+                if (to.equals(roomId)) onSig(id, d);
+              }
+            }
+
+            Peer connect(final String id) {
+              Peer ex = peers.get(id);
+              if (ex != null || !roomOn) return ex;
+              ensureFactory();
+              final Peer peer = new Peer();
+              PeerConnection pc = factory.createPeerConnection(rtcCfg(), new PeerConnection.Observer() {
                 public void onSignalingChange(PeerConnection.SignalingState s) { }
                 public void onIceConnectionChange(PeerConnection.IceConnectionState s) { }
                 public void onIceConnectionReceivingChange(boolean b) { }
@@ -587,7 +1230,7 @@ jobs:
                     if (c.sdp == null || c.sdp.length() == 0) return;
                     try {
                       JSONObject j = new JSONObject().put("candidate", c.sdp).put("sdpMid", c.sdpMid).put("sdpMLineIndex", c.sdpMLineIndex);
-                      sendB("vsig", new JSONObject().put("to", id).put("ice", j));
+                      roomSend("vsig", new JSONObject().put("to", id).put("ice", j));
                     } catch (Exception e) { }
                   }});
                 }
@@ -599,26 +1242,22 @@ jobs:
                 @Override public void onConnectionChange(final PeerConnection.PeerConnectionState s) {
                   h.post(new Runnable() { public void run() {
                     peer.st = s.name();
-                    if (s == PeerConnection.PeerConnectionState.FAILED) closePeer(id);
-                    else push();
+                    if (s == PeerConnection.PeerConnectionState.FAILED) closePeer(id); else push();
                   }});
                 }
                 @Override public void onAddTrack(final RtpReceiver r, MediaStream[] ms) {
                   h.post(new Runnable() { public void run() {
                     MediaStreamTrack t = r.track();
-                    if (t instanceof AudioTrack) {
-                      AudioTrack a = (AudioTrack) t;
-                      a.setVolume(vol * 3);
-                      peer.remote.add(a);
-                    }
+                    if (t instanceof AudioTrack) { AudioTrack a = (AudioTrack) t; a.setVolume(vol * 3); peer.remote.add(a); }
                   }});
                 }
               });
               if (pc == null) return null;
               peer.pc = pc;
               peers.put(id, peer);
-              pc.addTrack(local, Collections.singletonList("s" + myId));
-              if (myId.compareTo(id) < 0) {
+              RtpSender snd = pc.addTrack(mic(), Collections.singletonList("s" + roomId));
+              limitAudio(snd);
+              if (roomId.compareTo(id) < 0) {
                 pc.createOffer(new Sdp() {
                   @Override public void onCreateSuccess(final SessionDescription sd) {
                     h.post(new Runnable() { public void run() { setLocalAndSend(id, peer, sd); } });
@@ -629,14 +1268,15 @@ jobs:
               return peer;
             }
 
-            void setLocalAndSend(final String id, final Peer peer, final SessionDescription sd) {
+            void setLocalAndSend(final String id, final Peer peer, final SessionDescription raw) {
               if (peers.get(id) != peer) return;
+              final SessionDescription sd = hq(raw);
               peer.pc.setLocalDescription(new Sdp() {
                 @Override public void onSetSuccess() {
                   h.post(new Runnable() { public void run() {
                     try {
                       JSONObject j = new JSONObject().put("type", sd.type.canonicalForm()).put("sdp", sd.description);
-                      sendB("vsig", new JSONObject().put("to", id).put("sdp", j));
+                      roomSend("vsig", new JSONObject().put("to", id).put("sdp", j));
                     } catch (Exception e) { }
                   }});
                 }
@@ -649,11 +1289,9 @@ jobs:
               if (peer == null) return;
               final Peer pr = peer;
               try {
-                JSONObject s = d.optJSONObject("sdp");
-                JSONObject ic = d.optJSONObject("ice");
+                JSONObject s = d.optJSONObject("sdp"), ic = d.optJSONObject("ice");
                 if (s != null) {
-                  final SessionDescription sd = new SessionDescription(
-                      SessionDescription.Type.fromCanonicalForm(s.getString("type")), s.getString("sdp"));
+                  final SessionDescription sd = new SessionDescription(SessionDescription.Type.fromCanonicalForm(s.getString("type")), s.getString("sdp"));
                   pr.pc.setRemoteDescription(new Sdp() {
                     @Override public void onSetSuccess() {
                       h.post(new Runnable() { public void run() {
@@ -685,12 +1323,13 @@ jobs:
               push();
             }
 
-            /* ---------- Steuerung aus der Oberfläche ---------- */
+            /* ================= Steuerung aus der Oberfläche (beliebiger Thread) ================= */
+            void post(Runnable r) { h.post(r); }
+
             void toggleMute() {
               h.post(new Runnable() { public void run() {
-                if (!on || local == null) return;
                 muted = !muted;
-                local.setEnabled(!muted);
+                if (micTrack != null) micTrack.setEnabled(!muted);
                 push();
               }});
             }
@@ -699,23 +1338,34 @@ jobs:
               h.post(new Runnable() { public void run() {
                 vol = v;
                 for (Peer p : peers.values()) for (AudioTrack a : p.remote) { try { a.setVolume(vol * 3); } catch (Exception e) { } }
+                if (cRemoteAudio != null) { try { cRemoteAudio.setVolume(vol * 3); } catch (Exception e) { } }
               }});
             }
 
             void push() {
               try {
                 JSONObject o = new JSONObject();
-                o.put("on", on).put("muted", muted).put("status", status).put("room", on ? room : "");
+                o.put("on", roomOn).put("muted", muted).put("status", status).put("room", roomOn ? room : "").put("nick", nick).put("online", lobbyOn);
                 JSONArray arr = new JSONArray();
-                if (on) {
+                if (roomOn) {
                   arr.put(new JSONObject().put("n", nick).put("me", true));
-                  for (Map.Entry<String, String> e : names.entrySet()) {
-                    if (e.getKey().equals(myId)) continue;
+                  for (Map.Entry<String, String> e : roomNames.entrySet()) {
+                    if (e.getKey().equals(roomId)) continue;
                     Peer p = peers.get(e.getKey());
                     arr.put(new JSONObject().put("n", e.getValue()).put("st", p != null ? p.st : "NEW"));
                   }
                 }
                 o.put("people", arr);
+                JSONArray ca = new JSONArray();
+                for (Map.Entry<String, String> e : contacts.entrySet()) {
+                  Boolean b = contactBusy.get(e.getKey());
+                  ca.put(new JSONObject().put("id", e.getKey()).put("n", e.getValue()).put("busy", b != null && b));
+                }
+                o.put("contacts", ca);
+                JSONObject c = new JSONObject();
+                c.put("st", cState == C_OUT ? "out" : cState == C_IN ? "in" : cState == C_ACTIVE ? "active" : "");
+                c.put("n", cName).put("cam", camOn).put("scr", screenOn).put("video", cWantVideo).put("spk", speaker);
+                o.put("call", c);
                 lastState = o.toString();
                 Listener l = ui;
                 if (l != null) l.onUpdate(lastState);
@@ -725,6 +1375,7 @@ jobs:
             @Override
             public void onDestroy() {
               inst = null;
+              stopRinging();
               if (wl != null && wl.isHeld()) wl.release();
               if (wifi != null && wifi.isHeld()) wifi.release();
               ht.quitSafely();
@@ -733,6 +1384,249 @@ jobs:
 
             @Override
             public IBinder onBind(Intent i) { return null; }
+          }
+
+          EOF_X
+          cat > app/src/main/java/de/schrott/sprachchat/Rt.java <<'EOF_X'
+          package de.schrott.sprachchat;
+
+          import android.os.Handler;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.util.ArrayList;
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.concurrent.TimeUnit;
+
+          import okhttp3.OkHttpClient;
+          import okhttp3.Request;
+          import okhttp3.Response;
+          import okhttp3.WebSocket;
+          import okhttp3.WebSocketListener;
+
+          /* Kleiner Supabase-Realtime-Client (Phoenix-Protokoll v1): eine Verbindung, mehrere Kanäle.
+             Alle Methoden nur auf dem Handler-Thread aufrufen. */
+          public class Rt {
+            static final String HOST = "iwhnstslxokflxwzheut.supabase.co";
+            static final String KEY = "sb_publishable_lEymaVg-nG9gYdTPA3hcWQ_IR8TMY1W";
+
+            public interface Cb {
+              void onJoined();
+              void onLost();
+              void onBroadcast(String event, JSONObject payload);
+              void onPresence(String event, JSONObject payload);
+            }
+
+            static class Chan {
+              String name, topic, key, joinRef = "";
+              JSONObject track;
+              Cb cb;
+              boolean joined;
+            }
+
+            final Handler h;
+            final OkHttpClient http = new OkHttpClient.Builder()
+                .pingInterval(20, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).build();
+            final Map<String, Chan> chans = new HashMap<>();
+            WebSocket ws;
+            boolean open = false, connecting = false;
+            int gen = 0, ref = 0;
+
+            Rt(Handler h) { this.h = h; }
+
+            String nextRef() { return String.valueOf(++ref); }
+
+            void join(String name, String presenceKey, JSONObject track, Cb cb) {
+              leave(name);
+              Chan c = new Chan();
+              c.name = name;
+              c.topic = "realtime:" + name;
+              c.key = presenceKey;
+              c.track = track;
+              c.cb = cb;
+              chans.put(name, c);
+              if (open) sendJoin(c); else connect();
+            }
+
+            void leave(String name) {
+              Chan c = chans.remove(name);
+              if (c == null) return;
+              if (open) raw(c.topic, "phx_leave", new JSONObject(), c.joinRef);
+              if (chans.isEmpty()) {
+                final WebSocket w = ws;
+                ws = null;
+                open = false;
+                connecting = false;
+                gen++;
+                if (w != null) h.postDelayed(new Runnable() { public void run() { try { w.close(1000, "bye"); } catch (Exception e) { } } }, 400);
+              }
+            }
+
+            boolean isJoined(String name) {
+              Chan c = chans.get(name);
+              return c != null && c.joined && open;
+            }
+
+            void broadcast(String name, String event, JSONObject payload) {
+              Chan c = chans.get(name);
+              if (c == null || !c.joined || !open) return;
+              try {
+                JSONObject p = new JSONObject().put("type", "broadcast").put("event", event).put("payload", payload);
+                raw(c.topic, "broadcast", p, c.joinRef);
+              } catch (Exception e) { }
+            }
+
+            void track(String name, JSONObject t) {
+              Chan c = chans.get(name);
+              if (c == null) return;
+              c.track = t;
+              if (!c.joined || !open) return;
+              try {
+                JSONObject p = new JSONObject().put("type", "presence").put("event", "track").put("payload", t);
+                raw(c.topic, "presence", p, c.joinRef);
+              } catch (Exception e) { }
+            }
+
+            void raw(String topic, String event, JSONObject payload, String joinRef) {
+              try {
+                JSONObject m = new JSONObject();
+                m.put("topic", topic);
+                m.put("event", event);
+                m.put("payload", payload);
+                m.put("ref", nextRef());
+                if (joinRef != null && joinRef.length() > 0) m.put("join_ref", joinRef);
+                if (ws != null) ws.send(m.toString());
+              } catch (Exception e) { }
+            }
+
+            void sendJoin(Chan c) {
+              try {
+                c.joined = false;
+                c.joinRef = nextRef();
+                JSONObject cfg = new JSONObject()
+                    .put("broadcast", new JSONObject().put("self", false).put("ack", false))
+                    .put("presence", new JSONObject().put("key", c.key))
+                    .put("postgres_changes", new JSONArray())
+                    .put("private", false);
+                JSONObject m = new JSONObject();
+                m.put("topic", c.topic);
+                m.put("event", "phx_join");
+                m.put("payload", new JSONObject().put("config", cfg));
+                m.put("ref", c.joinRef);
+                m.put("join_ref", c.joinRef);
+                if (ws != null) ws.send(m.toString());
+              } catch (Exception e) { }
+            }
+
+            void connect() {
+              if (open || connecting || chans.isEmpty()) return;
+              connecting = true;
+              final int g = ++gen;
+              Request req = new Request.Builder()
+                  .url("wss://" + HOST + "/realtime/v1/websocket?apikey=" + KEY + "&vsn=1.0.0").build();
+              ws = http.newWebSocket(req, new WebSocketListener() {
+                @Override public void onOpen(WebSocket w, Response r) {
+                  h.post(new Runnable() { public void run() {
+                    if (g != gen) return;
+                    open = true;
+                    connecting = false;
+                    for (Chan c : new ArrayList<>(chans.values())) sendJoin(c);
+                    heartbeat(g);
+                  }});
+                }
+                @Override public void onMessage(WebSocket w, final String text) {
+                  h.post(new Runnable() { public void run() { if (g == gen) handle(text); } });
+                }
+                @Override public void onClosed(WebSocket w, int code, String why) {
+                  h.post(new Runnable() { public void run() { if (g == gen) lost(); } });
+                }
+                @Override public void onFailure(WebSocket w, Throwable t, Response r) {
+                  h.post(new Runnable() { public void run() { if (g == gen) lost(); } });
+                }
+              });
+            }
+
+            void heartbeat(final int g) {
+              h.postDelayed(new Runnable() { public void run() {
+                if (g != gen || !open) return;
+                raw("phoenix", "heartbeat", new JSONObject(), null);
+                h.postDelayed(this, 25000);
+              }}, 25000);
+            }
+
+            void lost() {
+              open = false;
+              connecting = false;
+              ws = null;
+              gen++;
+              for (Chan c : new ArrayList<>(chans.values())) { c.joined = false; c.cb.onLost(); }
+              h.postDelayed(new Runnable() { public void run() { connect(); } }, 3000);
+            }
+
+            void handle(String text) {
+              try {
+                JSONObject m = new JSONObject(text);
+                String topic = m.optString("topic"), ev = m.optString("event");
+                Chan c = null;
+                for (Chan x : chans.values()) if (x.topic.equals(topic)) { c = x; break; }
+                if (c == null) return;
+                JSONObject p = m.optJSONObject("payload");
+                if (p == null) p = new JSONObject();
+                if ("phx_reply".equals(ev)) {
+                  if (c.joinRef.equals(m.optString("ref")) && "ok".equals(p.optString("status"))) {
+                    c.joined = true;
+                    if (c.track != null) track(c.name, c.track);
+                    c.cb.onJoined();
+                  }
+                } else if ("broadcast".equals(ev)) {
+                  JSONObject d = p.optJSONObject("payload");
+                  if (d != null) c.cb.onBroadcast(p.optString("event"), d);
+                } else if ("presence_state".equals(ev) || "presence_diff".equals(ev)) {
+                  c.cb.onPresence(ev, p);
+                } else if ("phx_error".equals(ev) || "phx_close".equals(ev)) {
+                  if (!chans.containsValue(c)) return;
+                  c.joined = false;
+                  c.cb.onLost();
+                  final Chan cc = c;
+                  h.postDelayed(new Runnable() { public void run() { if (chans.containsValue(cc) && open) sendJoin(cc); } }, 2000);
+                }
+              } catch (Exception e) { }
+            }
+
+            /* Hilfen für Presence: Schlüssel -> Name */
+            static void addPresence(JSONObject o, Map<String, String> names, Map<String, Boolean> busy) {
+              if (o == null) return;
+              java.util.Iterator<String> it = o.keys();
+              while (it.hasNext()) {
+                String k = it.next();
+                JSONObject v = o.optJSONObject(k);
+                String n = "Spieler";
+                boolean b = false;
+                if (v != null) {
+                  JSONArray metas = v.optJSONArray("metas");
+                  if (metas != null && metas.length() > 0) {
+                    JSONObject m0 = metas.optJSONObject(metas.length() - 1);
+                    if (m0 != null) { n = m0.optString("n", "Spieler"); b = m0.optBoolean("busy", false); }
+                  }
+                }
+                if (n.length() > 14) n = n.substring(0, 14);
+                names.put(k, n);
+                if (busy != null) busy.put(k, b);
+              }
+            }
+
+            static void removePresence(JSONObject o, Map<String, String> names, Map<String, Boolean> busy, String keep) {
+              if (o == null) return;
+              java.util.Iterator<String> it = o.keys();
+              while (it.hasNext()) {
+                String k = it.next();
+                if (k.equals(keep)) continue;
+                names.remove(k);
+                if (busy != null) busy.remove(k);
+              }
+            }
           }
 
           EOF_X
@@ -757,52 +1651,75 @@ jobs:
           cGVvcGxlIGRpdntkaXNwbGF5OmZsZXg7anVzdGlmeS1jb250ZW50OnNwYWNlLWJldHdlZW47cGFkZGluZzo4cHggNHB4O2JvcmRl
           ci1ib3R0b206MXB4IHNvbGlkICNmZmZmZmYxNH0jcGVvcGxlIGRpdjpsYXN0LWNoaWxke2JvcmRlcjowfQoudGFsa3tjb2xvcjoj
           MTZjNDdmfSNzdGF0dXN7Zm9udC1zaXplOjE0cHg7b3BhY2l0eTouODttYXJnaW4tdG9wOjhweDttaW4taGVpZ2h0OjIwcHh9aW5w
-          dXRbdHlwZT1yYW5nZV17d2lkdGg6MTAwJX0KI2luc3RhbGx7YmFja2dyb3VuZDojZmZjNDAwO2NvbG9yOiMxMTE7d2lkdGg6MTAw
-          JX0KPC9zdHlsZT48L2hlYWQ+Cjxib2R5Pgo8aDE+8J+OpCBTY2hyb3R0IFNwcmFjaGNoYXQ8L2gxPgo8ZGl2IGNsYXNzPSJzdWIi
-          Pk1pdCBGcmV1bmRlbiByZWRlbiDigJMgYXVjaCB3w6RocmVuZCBkZXMgU3BpZWxzIHVuZCB3ZW5uIGRhcyBIYW5keSBpbiBlaW5l
-          ciBhbmRlcmVuIEFwcCBpc3QuPC9kaXY+Cgo8ZGl2IGNsYXNzPSJjYXJkIj4KIDxsYWJlbCBmb3I9Im5pY2siPkRlaW4gTmFtZTwv
-          bGFiZWw+PGlucHV0IGlkPSJuaWNrIiB0eXBlPSJ0ZXh0IiBtYXhsZW5ndGg9IjE0IiBwbGFjZWhvbGRlcj0iTmFtZSI+CiA8bGFi
-          ZWw+UmF1bTwvbGFiZWw+CiA8ZGl2IGNsYXNzPSJyb3ciPjxidXR0b24gaWQ9InJXb3JsZCIgY2xhc3M9InNlbCI+8J+MjSDDlmZm
-          ZW50bGljaGUgV2VsdDwvYnV0dG9uPjxidXR0b24gaWQ9InJDb2RlIj7wn5SSIEVpZ2VuZXIgUmF1bTwvYnV0dG9uPjwvZGl2Pgog
-          PGRpdiBpZD0iY29kZUJveCIgaGlkZGVuPjxsYWJlbCBmb3I9ImNvZGUiPlJhdW0tQ29kZSAoZ2xlaWNoIHdpZSBkZWluIEZyZXVu
-          ZCk8L2xhYmVsPjxpbnB1dCBpZD0iY29kZSIgdHlwZT0idGV4dCIgbWF4bGVuZ3RoPSIxMiIgcGxhY2Vob2xkZXI9InouIEIuIEpV
-          TDEyMyI+PC9kaXY+CjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIj4KIDxidXR0b24gaWQ9ImNhbGwiPvCfk54gQmVpdHJldGVuPC9i
-          dXR0b24+CiA8ZGl2IGNsYXNzPSJyb3ciIHN0eWxlPSJtYXJnaW4tdG9wOjEwcHgiPjxidXR0b24gaWQ9Im11dGUiIGRpc2FibGVk
-          PvCfjpnvuI8gTWlrcm8gYW48L2J1dHRvbj48L2Rpdj4KIDxsYWJlbCBmb3I9InZvbCI+TGF1dHN0w6Rya2UgZGVyIEZyZXVuZGU8
-          L2xhYmVsPjxpbnB1dCBpZD0idm9sIiB0eXBlPSJyYW5nZSIgbWluPSIwIiBtYXg9IjEiIHN0ZXA9IjAuMDUiIHZhbHVlPSIxIj4K
-          IDxkaXYgaWQ9InN0YXR1cyI+PC9kaXY+CjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIj48Yj5JbSBSYXVtPC9iPjxkaXYgaWQ9InBl
-          b3BsZSI+PGRpdj48c3BhbiBzdHlsZT0ib3BhY2l0eTouNiI+Tm9jaCBuaWVtYW5kPC9zcGFuPjwvZGl2PjwvZGl2PjwvZGl2Pgo8
-          c2NyaXB0PgooKCk9Pntjb25zdCAkPWlkPT5kb2N1bWVudC5nZXRFbGVtZW50QnlJZChpZCksQT13aW5kb3cuQW5kcm9pZDtsZXQg
-          cm9vbU1vZGU9J3dvcmxkJyxvbj1mYWxzZTsKdHJ5eyQoJ25pY2snKS52YWx1ZT1sb2NhbFN0b3JhZ2UuZ2V0SXRlbSgnc2Ffbmlj
-          aycpfHwnJzskKCdjb2RlJykudmFsdWU9bG9jYWxTdG9yYWdlLmdldEl0ZW0oJ3NhX3Zjb2RlJyl8fCcnOyQoJ3ZvbCcpLnZhbHVl
-          PWxvY2FsU3RvcmFnZS5nZXRJdGVtKCdzYV92b2xDYWxsJyl8fDF9Y2F0Y2goZSl7fQpjb25zdCByb29tPSgpPT57aWYocm9vbU1v
-          ZGU9PT0nd29ybGQnKXJldHVybidzY2hyb3R0LXdvcmxkJztjb25zdCBjPSQoJ2NvZGUnKS52YWx1ZS50cmltKCkudG9VcHBlckNh
-          c2UoKS5yZXBsYWNlKC9bXkEtWjAtOV0vZywnJyk7cmV0dXJuIGM/J3NjaHJvdHQtdm9pY2UtJytjOicnfTsKd2luZG93LnZjVXBk
-          YXRlPXM9Pntvbj0hIXMub247JCgnc3RhdHVzJykudGV4dENvbnRlbnQ9cy5zdGF0dXN8fCcnOyQoJ2NhbGwnKS50ZXh0Q29udGVu
-          dD1vbj8n8J+TtCBBdWZsZWdlbic6J/Cfk54gQmVpdHJldGVuJzskKCdjYWxsJykuY2xhc3NMaXN0LnRvZ2dsZSgnb24nLG9uKTsK
-          ICQoJ211dGUnKS5kaXNhYmxlZD0hb247JCgnbXV0ZScpLnRleHRDb250ZW50PXMubXV0ZWQ/J/CflIcgU3R1bW1nZXNjaGFsdGV0
-          Jzon8J+Ome+4jyBNaWtybyBhbic7JCgnbXV0ZScpLmNsYXNzTGlzdC50b2dnbGUoJ20nLCEhcy5tdXRlZCk7CiBpZihzLnJvb20m
-          JnMucm9vbSE9PSdzY2hyb3R0LXdvcmxkJyl7cm9vbU1vZGU9J2NvZGUnOyQoJ3JDb2RlJykuY2xhc3NMaXN0LmFkZCgnc2VsJyk7
-          JCgncldvcmxkJykuY2xhc3NMaXN0LnJlbW92ZSgnc2VsJyk7JCgnY29kZUJveCcpLmhpZGRlbj1mYWxzZX0KIGNvbnN0IGJveD0k
-          KCdwZW9wbGUnKTtib3guaW5uZXJIVE1MPScnO2NvbnN0IGxpc3Q9cy5wZW9wbGV8fFtdO2lmKCFsaXN0Lmxlbmd0aCl7Ym94Lmlu
-          bmVySFRNTD0nPGRpdj48c3BhbiBzdHlsZT0ib3BhY2l0eTouNiI+Tm9jaCBuaWVtYW5kPC9zcGFuPjwvZGl2Pic7cmV0dXJufQog
-          Zm9yKGNvbnN0IHAgb2YgbGlzdCl7Y29uc3QgZD1kb2N1bWVudC5jcmVhdGVFbGVtZW50KCdkaXYnKSxhPWRvY3VtZW50LmNyZWF0
-          ZUVsZW1lbnQoJ3NwYW4nKSxiPWRvY3VtZW50LmNyZWF0ZUVsZW1lbnQoJ3NwYW4nKTthLnRleHRDb250ZW50PXAubisocC5tZT8n
-          IChkdSknOicnKTtiLnRleHRDb250ZW50PXAubWU/KHMubXV0ZWQ/J/CflIcnOifwn46Z77iPJyk6cC5zdD09PSdDT05ORUNURUQn
-          Pyfwn5SKIHZlcmJ1bmRlbic6J+KApiB2ZXJiaW5kZXQnO2lmKHAuc3Q9PT0nQ09OTkVDVEVEJyliLmNsYXNzTmFtZT0ndGFsayc7
-          ZC5hcHBlbmQoYSxiKTtib3guYXBwZW5kQ2hpbGQoZCl9fTsKJCgnY2FsbCcpLm9uY2xpY2s9KCk9PntpZighQSl7JCgnc3RhdHVz
-          JykudGV4dENvbnRlbnQ9J051ciBpbiBkZXIgQXBwJztyZXR1cm59aWYob24pe0EubGVhdmUoKTtyZXR1cm59Y29uc3Qgcj1yb29t
-          KCk7aWYoIXIpeyQoJ3N0YXR1cycpLnRleHRDb250ZW50PSdCaXR0ZSBlaW5lbiBSYXVtLUNvZGUgZWluZ2ViZW4nO3JldHVybn0K
-          IGNvbnN0IG49KCQoJ25pY2snKS52YWx1ZS50cmltKCl8fCdTcGllbGVyJykuc2xpY2UoMCwxNCk7dHJ5e2xvY2FsU3RvcmFnZS5z
-          ZXRJdGVtKCdzYV9uaWNrJyxuKTtsb2NhbFN0b3JhZ2Uuc2V0SXRlbSgnc2FfdmNvZGUnLCQoJ2NvZGUnKS52YWx1ZSl9Y2F0Y2go
-          ZSl7fSQoJ3N0YXR1cycpLnRleHRDb250ZW50PSdWZXJiaW5kZSDigKYnO0Euam9pbihyLG4pfTsKJCgnbXV0ZScpLm9uY2xpY2s9
-          KCk9PkEmJkEubXV0ZSgpOwokKCd2b2wnKS5vbmlucHV0PSgpPT57dHJ5e2xvY2FsU3RvcmFnZS5zZXRJdGVtKCdzYV92b2xDYWxs
-          JywkKCd2b2wnKS52YWx1ZSl9Y2F0Y2goZSl7fUEmJkEudm9sKCskKCd2b2wnKS52YWx1ZSl9OwokKCdyV29ybGQnKS5vbmNsaWNr
-          PSgpPT57aWYob24pcmV0dXJuO3Jvb21Nb2RlPSd3b3JsZCc7JCgncldvcmxkJykuY2xhc3NMaXN0LmFkZCgnc2VsJyk7JCgnckNv
-          ZGUnKS5jbGFzc0xpc3QucmVtb3ZlKCdzZWwnKTskKCdjb2RlQm94JykuaGlkZGVuPXRydWV9OwokKCdyQ29kZScpLm9uY2xpY2s9
-          KCk9PntpZihvbilyZXR1cm47cm9vbU1vZGU9J2NvZGUnOyQoJ3JDb2RlJykuY2xhc3NMaXN0LmFkZCgnc2VsJyk7JCgncldvcmxk
-          JykuY2xhc3NMaXN0LnJlbW92ZSgnc2VsJyk7JCgnY29kZUJveCcpLmhpZGRlbj1mYWxzZX07CmlmKEEpe0Eudm9sKCskKCd2b2wn
-          KS52YWx1ZSk7QS5yZWZyZXNoKCl9fSkoKTsKPC9zY3JpcHQ+PC9ib2R5PjwvaHRtbD4=
+          dXRbdHlwZT1yYW5nZV17d2lkdGg6MTAwJX0KI2NvbnRhY3RzIGRpdntkaXNwbGF5OmZsZXg7YWxpZ24taXRlbXM6Y2VudGVyO2dh
+          cDo2cHg7cGFkZGluZzo3cHggMnB4O2JvcmRlci1ib3R0b206MXB4IHNvbGlkICNmZmZmZmYxNH0jY29udGFjdHMgZGl2Omxhc3Qt
+          Y2hpbGR7Ym9yZGVyOjB9I2NvbnRhY3RzIHNwYW57ZmxleDoxfSNjb250YWN0cyBidXR0b257cGFkZGluZzo5cHggMTJweDtmb250
+          LXNpemU6MTZweDtib3JkZXItcmFkaXVzOjEycHh9I2NvbnRhY3RzIC52e2JhY2tncm91bmQ6IzE3NjlmZn0jY29udGFjdHMgLmF7
+          YmFja2dyb3VuZDojMTZjNDdmO2NvbG9yOiMwNDE0MGN9CiNpbnN0YWxse2JhY2tncm91bmQ6I2ZmYzQwMDtjb2xvcjojMTExO3dp
+          ZHRoOjEwMCV9Cjwvc3R5bGU+PC9oZWFkPgo8Ym9keT4KPGgxPvCfjqQgU2Nocm90dCBTcHJhY2hjaGF0PC9oMT4KPGRpdiBjbGFz
+          cz0ic3ViIj5NaXQgRnJldW5kZW4gcmVkZW4g4oCTIGF1Y2ggd8OkaHJlbmQgZGVzIFNwaWVscyB1bmQgd2VubiBkYXMgSGFuZHkg
+          aW4gZWluZXIgYW5kZXJlbiBBcHAgaXN0LjwvZGl2PgoKPGRpdiBjbGFzcz0iY2FyZCI+PGI+8J+TniBGcmV1bmRlIG1pdCBkZXIg
+          QXBwPC9iPjxkaXYgc3R5bGU9ImZvbnQtc2l6ZToxM3B4O29wYWNpdHk6Ljc7bWFyZ2luOjRweCAwIDZweCI+RWluemVsbiBhbnJ1
+          ZmVuIOKAkyBtaXQgVG9uIG9kZXIgVmlkZW8uIEthbWVyYSAmYW1wOyBCaWxkc2NoaXJtIGthbm5zdCBkdSBpbSBBbnJ1ZiBhbi0g
+          dW5kIGF1c21hY2hlbi48L2Rpdj48ZGl2IGlkPSJjb250YWN0cyI+PGRpdj48c3BhbiBzdHlsZT0ib3BhY2l0eTouNiI+R2VyYWRl
+          IG5pZW1hbmQgb25saW5lPC9zcGFuPjwvZGl2PjwvZGl2PjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIj4KIDxsYWJlbCBmb3I9Im5p
+          Y2siPkRlaW4gTmFtZTwvbGFiZWw+PGlucHV0IGlkPSJuaWNrIiB0eXBlPSJ0ZXh0IiBtYXhsZW5ndGg9IjE0IiBwbGFjZWhvbGRl
+          cj0iTmFtZSI+CiA8bGFiZWw+UmF1bTwvbGFiZWw+CiA8ZGl2IGNsYXNzPSJyb3ciPjxidXR0b24gaWQ9InJXb3JsZCIgY2xhc3M9
+          InNlbCI+8J+MjSDDlmZmZW50bGljaGUgV2VsdDwvYnV0dG9uPjxidXR0b24gaWQ9InJDb2RlIj7wn5SSIEVpZ2VuZXIgUmF1bTwv
+          YnV0dG9uPjwvZGl2PgogPGRpdiBpZD0iY29kZUJveCIgaGlkZGVuPjxsYWJlbCBmb3I9ImNvZGUiPlJhdW0tQ29kZSAoZ2xlaWNo
+          IHdpZSBkZWluIEZyZXVuZCk8L2xhYmVsPjxpbnB1dCBpZD0iY29kZSIgdHlwZT0idGV4dCIgbWF4bGVuZ3RoPSIxMiIgcGxhY2Vo
+          b2xkZXI9InouIEIuIEpVTDEyMyI+PC9kaXY+CjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIj4KIDxidXR0b24gaWQ9ImNhbGwiPvCf
+          k54gQmVpdHJldGVuPC9idXR0b24+CiA8ZGl2IGNsYXNzPSJyb3ciIHN0eWxlPSJtYXJnaW4tdG9wOjEwcHgiPjxidXR0b24gaWQ9
+          Im11dGUiIGRpc2FibGVkPvCfjpnvuI8gTWlrcm8gYW48L2J1dHRvbj48L2Rpdj4KIDxsYWJlbCBmb3I9InZvbCI+TGF1dHN0w6Ry
+          a2UgZGVyIEZyZXVuZGU8L2xhYmVsPjxpbnB1dCBpZD0idm9sIiB0eXBlPSJyYW5nZSIgbWluPSIwIiBtYXg9IjEiIHN0ZXA9IjAu
+          MDUiIHZhbHVlPSIxIj4KIDxkaXYgaWQ9InN0YXR1cyI+PC9kaXY+CjwvZGl2Pgo8ZGl2IGNsYXNzPSJjYXJkIj48Yj7wn5GlIEdy
+          dXBwZW5yYXVtIOKAkyBpbSBSYXVtPC9iPjxkaXYgaWQ9InBlb3BsZSI+PGRpdj48c3BhbiBzdHlsZT0ib3BhY2l0eTouNiI+Tm9j
+          aCBuaWVtYW5kPC9zcGFuPjwvZGl2PjwvZGl2PjwvZGl2Pgo8c2NyaXB0PgooKCk9Pntjb25zdCAkPWlkPT5kb2N1bWVudC5nZXRF
+          bGVtZW50QnlJZChpZCksQT13aW5kb3cuQW5kcm9pZDtsZXQgcm9vbU1vZGU9J3dvcmxkJyxvbj1mYWxzZTsKdHJ5eyQoJ25pY2sn
+          KS52YWx1ZT1sb2NhbFN0b3JhZ2UuZ2V0SXRlbSgnc2FfbmljaycpfHwnJzskKCdjb2RlJykudmFsdWU9bG9jYWxTdG9yYWdlLmdl
+          dEl0ZW0oJ3NhX3Zjb2RlJyl8fCcnOyQoJ3ZvbCcpLnZhbHVlPWxvY2FsU3RvcmFnZS5nZXRJdGVtKCdzYV92b2xDYWxsJyl8fDF9
+          Y2F0Y2goZSl7fQpjb25zdCByb29tPSgpPT57aWYocm9vbU1vZGU9PT0nd29ybGQnKXJldHVybidzY2hyb3R0LXdvcmxkJztjb25z
+          dCBjPSQoJ2NvZGUnKS52YWx1ZS50cmltKCkudG9VcHBlckNhc2UoKS5yZXBsYWNlKC9bXkEtWjAtOV0vZywnJyk7cmV0dXJuIGM/
+          J3NjaHJvdHQtdm9pY2UtJytjOicnfTsKY29uc3QgY29udGFjdHM9bGlzdD0+e2NvbnN0IGJveD0kKCdjb250YWN0cycpO2JveC5p
+          bm5lckhUTUw9Jyc7aWYoIWxpc3R8fCFsaXN0Lmxlbmd0aCl7Ym94LmlubmVySFRNTD0nPGRpdj48c3BhbiBzdHlsZT0ib3BhY2l0
+          eTouNiI+R2VyYWRlIG5pZW1hbmQgb25saW5lPC9zcGFuPjwvZGl2Pic7cmV0dXJufQogbGlzdC5zb3J0KChhLGIpPT5hLm4ubG9j
+          YWxlQ29tcGFyZShiLm4pKTtmb3IoY29uc3QgYyBvZiBsaXN0KXtjb25zdCBkPWRvY3VtZW50LmNyZWF0ZUVsZW1lbnQoJ2Rpdicp
+          LG49ZG9jdW1lbnQuY3JlYXRlRWxlbWVudCgnc3BhbicpO24udGV4dENvbnRlbnQ9KGMuYnVzeT8n8J+UtCAnOifwn5+iICcpK2Mu
+          bisoYy5idXN5PycgKGJlc2Now6RmdGlndCknOicnKTtkLmFwcGVuZENoaWxkKG4pOwogIGlmKCFjLmJ1c3kpe2NvbnN0IGE9ZG9j
+          dW1lbnQuY3JlYXRlRWxlbWVudCgnYnV0dG9uJyk7YS5jbGFzc05hbWU9J2EnO2EudGV4dENvbnRlbnQ9J/Cfk54nO2Eub25jbGlj
+          az0oKT0+QSYmQS5jYWxsKGMuaWQsZmFsc2UpO2NvbnN0IHY9ZG9jdW1lbnQuY3JlYXRlRWxlbWVudCgnYnV0dG9uJyk7di5jbGFz
+          c05hbWU9J3YnO3YudGV4dENvbnRlbnQ9J/CfjqUnO3Yub25jbGljaz0oKT0+QSYmQS5jYWxsKGMuaWQsdHJ1ZSk7ZC5hcHBlbmQo
+          YSx2KX1ib3guYXBwZW5kQ2hpbGQoZCl9fTsKd2luZG93LnZjVXBkYXRlPXM9PntpZihzLmNvbnRhY3RzKWNvbnRhY3RzKHMuY29u
+          dGFjdHMpO2lmKHMubmljayYmZG9jdW1lbnQuYWN0aXZlRWxlbWVudCE9PSQoJ25pY2snKSYmISQoJ25pY2snKS52YWx1ZSkkKCdu
+          aWNrJykudmFsdWU9cy5uaWNrO29uPSEhcy5vbjskKCdzdGF0dXMnKS50ZXh0Q29udGVudD1zLnN0YXR1c3x8Jyc7JCgnY2FsbCcp
+          LnRleHRDb250ZW50PW9uPyfwn5O0IEF1ZmxlZ2VuJzon8J+TniBCZWl0cmV0ZW4nOyQoJ2NhbGwnKS5jbGFzc0xpc3QudG9nZ2xl
+          KCdvbicsb24pOwogJCgnbXV0ZScpLmRpc2FibGVkPSFvbjskKCdtdXRlJykudGV4dENvbnRlbnQ9cy5tdXRlZD8n8J+UhyBTdHVt
+          bWdlc2NoYWx0ZXQnOifwn46Z77iPIE1pa3JvIGFuJzskKCdtdXRlJykuY2xhc3NMaXN0LnRvZ2dsZSgnbScsISFzLm11dGVkKTsK
+          IGlmKHMucm9vbSYmcy5yb29tIT09J3NjaHJvdHQtd29ybGQnKXtyb29tTW9kZT0nY29kZSc7JCgnckNvZGUnKS5jbGFzc0xpc3Qu
+          YWRkKCdzZWwnKTskKCdyV29ybGQnKS5jbGFzc0xpc3QucmVtb3ZlKCdzZWwnKTskKCdjb2RlQm94JykuaGlkZGVuPWZhbHNlfQog
+          Y29uc3QgYm94PSQoJ3Blb3BsZScpO2JveC5pbm5lckhUTUw9Jyc7Y29uc3QgbGlzdD1zLnBlb3BsZXx8W107aWYoIWxpc3QubGVu
+          Z3RoKXtib3guaW5uZXJIVE1MPSc8ZGl2PjxzcGFuIHN0eWxlPSJvcGFjaXR5Oi42Ij5Ob2NoIG5pZW1hbmQ8L3NwYW4+PC9kaXY+
+          JztyZXR1cm59CiBmb3IoY29uc3QgcCBvZiBsaXN0KXtjb25zdCBkPWRvY3VtZW50LmNyZWF0ZUVsZW1lbnQoJ2RpdicpLGE9ZG9j
+          dW1lbnQuY3JlYXRlRWxlbWVudCgnc3BhbicpLGI9ZG9jdW1lbnQuY3JlYXRlRWxlbWVudCgnc3BhbicpO2EudGV4dENvbnRlbnQ9
+          cC5uKyhwLm1lPycgKGR1KSc6JycpO2IudGV4dENvbnRlbnQ9cC5tZT8ocy5tdXRlZD8n8J+Uhyc6J/CfjpnvuI8nKTpwLnN0PT09
+          J0NPTk5FQ1RFRCc/J/CflIogdmVyYnVuZGVuJzon4oCmIHZlcmJpbmRldCc7aWYocC5zdD09PSdDT05ORUNURUQnKWIuY2xhc3NO
+          YW1lPSd0YWxrJztkLmFwcGVuZChhLGIpO2JveC5hcHBlbmRDaGlsZChkKX19OwokKCdjYWxsJykub25jbGljaz0oKT0+e2lmKCFB
+          KXskKCdzdGF0dXMnKS50ZXh0Q29udGVudD0nTnVyIGluIGRlciBBcHAnO3JldHVybn1pZihvbil7QS5sZWF2ZSgpO3JldHVybn1j
+          b25zdCByPXJvb20oKTtpZighcil7JCgnc3RhdHVzJykudGV4dENvbnRlbnQ9J0JpdHRlIGVpbmVuIFJhdW0tQ29kZSBlaW5nZWJl
+          bic7cmV0dXJufQogY29uc3Qgbj0oJCgnbmljaycpLnZhbHVlLnRyaW0oKXx8J1NwaWVsZXInKS5zbGljZSgwLDE0KTt0cnl7bG9j
+          YWxTdG9yYWdlLnNldEl0ZW0oJ3NhX25pY2snLG4pO2xvY2FsU3RvcmFnZS5zZXRJdGVtKCdzYV92Y29kZScsJCgnY29kZScpLnZh
+          bHVlKX1jYXRjaChlKXt9JCgnc3RhdHVzJykudGV4dENvbnRlbnQ9J1ZlcmJpbmRlIOKApic7QS5qb2luKHIsbil9OwpsZXQgbnQ9
+          MDskKCduaWNrJykub25pbnB1dD0oKT0+e2NsZWFyVGltZW91dChudCk7bnQ9c2V0VGltZW91dCgoKT0+e2NvbnN0IG49KCQoJ25p
+          Y2snKS52YWx1ZS50cmltKCl8fCdTcGllbGVyJykuc2xpY2UoMCwxNCk7dHJ5e2xvY2FsU3RvcmFnZS5zZXRJdGVtKCdzYV9uaWNr
+          JyxuKX1jYXRjaChlKXt9QSYmQS5zZXROYW1lKG4pfSw2MDApfTsKJCgnbXV0ZScpLm9uY2xpY2s9KCk9PkEmJkEubXV0ZSgpOwok
+          KCd2b2wnKS5vbmlucHV0PSgpPT57dHJ5e2xvY2FsU3RvcmFnZS5zZXRJdGVtKCdzYV92b2xDYWxsJywkKCd2b2wnKS52YWx1ZSl9
+          Y2F0Y2goZSl7fUEmJkEudm9sKCskKCd2b2wnKS52YWx1ZSl9OwokKCdyV29ybGQnKS5vbmNsaWNrPSgpPT57aWYob24pcmV0dXJu
+          O3Jvb21Nb2RlPSd3b3JsZCc7JCgncldvcmxkJykuY2xhc3NMaXN0LmFkZCgnc2VsJyk7JCgnckNvZGUnKS5jbGFzc0xpc3QucmVt
+          b3ZlKCdzZWwnKTskKCdjb2RlQm94JykuaGlkZGVuPXRydWV9OwokKCdyQ29kZScpLm9uY2xpY2s9KCk9PntpZihvbilyZXR1cm47
+          cm9vbU1vZGU9J2NvZGUnOyQoJ3JDb2RlJykuY2xhc3NMaXN0LmFkZCgnc2VsJyk7JCgncldvcmxkJykuY2xhc3NMaXN0LnJlbW92
+          ZSgnc2VsJyk7JCgnY29kZUJveCcpLmhpZGRlbj1mYWxzZX07CmlmKEEpe2lmKCQoJ25pY2snKS52YWx1ZS50cmltKCkpQS5zZXRO
+          YW1lKCQoJ25pY2snKS52YWx1ZS50cmltKCkuc2xpY2UoMCwxNCkpO0Eudm9sKCskKCd2b2wnKS52YWx1ZSk7QS5yZWZyZXNoKCl9
+          fSkoKTsKPC9zY3JpcHQ+PC9ib2R5PjwvaHRtbD4=
           EOF_X
           base64 -d > app/src/main/res/mipmap-xxxhdpi/ic_launcher.png <<'EOF_X'
           iVBORw0KGgoAAAANSUhEUgAAAgAAAAIACAYAAAD0eNT6AAAUe0lEQVR4Xu3dPZIbVReAYdvlIiD6AhckjonJWQQpy2E5pCyCxbAB
