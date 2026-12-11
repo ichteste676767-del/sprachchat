@@ -88,6 +88,13 @@ jobs:
 
           public class MainActivity extends Activity {
             WebView wv;
+
+            /* WebView glaubt immer, sie ist sichtbar -> Mikro & Ton laufen im Hintergrund weiter */
+            public static class BgWebView extends WebView {
+              public BgWebView(android.content.Context c) { super(c); }
+              @Override
+              protected void onWindowVisibilityChanged(int v) { super.onWindowVisibilityChanged(android.view.View.VISIBLE); }
+            }
             PermissionRequest pending;
 
             public class Bridge {
@@ -100,7 +107,7 @@ jobs:
             @Override
             protected void onCreate(Bundle b) {
               super.onCreate(b);
-              wv = new WebView(this);
+              wv = new BgWebView(this);
               setContentView(wv);
               WebSettings s = wv.getSettings();
               s.setJavaScriptEnabled(true);
@@ -154,6 +161,18 @@ jobs:
 
             @Override
             public void onBackPressed() { moveTaskToBack(true); }
+
+            @Override
+            protected void onPause() {
+              super.onPause();
+              if (wv != null) { wv.onResume(); wv.resumeTimers(); }
+            }
+
+            @Override
+            protected void onStop() {
+              super.onStop();
+              if (wv != null) { wv.onResume(); wv.resumeTimers(); }
+            }
 
             @Override
             protected void onDestroy() {
